@@ -1,0 +1,124 @@
+---
+- name: Namespace
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ rac_namespace }}"
+        labels:
+          app: oracle-xrac
+
+- name: Networks, DNS and shared ASM disks
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', item) | from_yaml_all | select | list }}"
+  loop:
+    - networks.yml.j2
+    - dns.yml.j2
+    - asm-pvcs.yml.j2
+
+- name: Wait for the RAC DNS
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: rac-dns
+    namespace: "{{ rac_namespace }}"
+  register: _dns
+  until: (_dns.resources[0].status.availableReplicas | default(0)) >= 1
+  retries: 30
+  delay: 10
+
+- name: Wait for the 9 shared disks to be Bound
+  kubernetes.core.k8s_info:
+    kind: PersistentVolumeClaim
+    namespace: "{{ rac_namespace }}"
+    label_selectors: [asm-diskgroup]
+  register: _pvcs
+  until: >-
+    _pvcs.resources | selectattr('status.phase', 'defined') | selectattr('status.phase', 'equalto', 'Bound')
+    | list | length == rac_asm_disks | length
+  retries: 40
+  delay: 15
+
+- name: RAC VMs (racnode1 in site A, racnode2 in site B)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', 'vm.yml.j2') | from_yaml_all | select | list }}"
+  vars:
+    vm_name: "{{ item.key }}"
+    node: "{{ item.value }}"
+    vm_zone: "{{ site_a_zone if item.value.site == 'a' else site_b_zone }}"
+  loop: "{{ rac_node_defs | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} -> {{ site_a_zone if item.value.site == 'a' else site_b_zone }}"
+
+- name: Wait for both VMs to run (root disk clone + boot, a few minutes)
+  kubernetes.core.k8s_info:
+    api_version: kubevirt.io/v1
+    kind: VirtualMachineInstance
+    name: "{{ item }}"
+    namespace: "{{ rac_namespace }}"
+  register: _vmi
+  until: (_vmi.resources[0].status.phase | default('')) == 'Running'
+  retries: 60
+  delay: 15
+  loop: "{{ rac_node_defs.keys() | list }}"
+
+- name: Read the nodes the VMs landed on
+  kubernetes.core.k8s_info:
+    kind: Node
+    name: "{{ item.resources[0].status.nodeName }}"
+  register: _vm_nodes
+  loop: "{{ _vmi.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Check each VM is in its own site
+  ansible.builtin.assert:
+    that: item.resources[0].metadata.labels['topology.kubernetes.io/zone'] == _want
+    success_msg: "{{ item.item.item }} on {{ item.resources[0].metadata.name }} ({{ _want }})"
+    fail_msg: "{{ item.item.item }} runs in {{ item.resources[0].metadata.labels['topology.kubernetes.io/zone'] }}, expected {{ _want }}"
+  vars:
+    _want: "{{ site_a_zone if rac_node_defs[item.item.item].site == 'a' else site_b_zone }}"
+  loop: "{{ _vm_nodes.results }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+
+# ssh exit 255 = can't connect yet (keep trying). Otherwise it's cloud-init's status:
+# 0 done, 2 done with warnings, 1 error (stop: usually the subscription).
+- name: Wait for SSH and cloud-init in the VMs (package installs take 5-10 minutes)
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -i
+      - "{{ rac_ssh_private_key_file | expanduser }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+      - -o
+      - LogLevel=ERROR
+      - -o
+      - ConnectTimeout=30
+      - -o
+      - "ProxyCommand={{ virtctl_bin }} port-forward --stdio=true vmi/{{ item }}.{{ rac_namespace }} 22"
+      - "cloud-user@{{ item }}"
+      - "sudo cloud-init status --wait >/dev/null 2>&1; rc=$?; sudo cloud-init status --long; exit $rc"
+  register: _ci
+  until: _ci.rc != 255
+  retries: 60
+  delay: 20
+  changed_when: false
+  failed_when: _ci.rc not in [0, 2]
+  loop: "{{ rac_node_defs.keys() | list }}"
+
+- name: Platform ready
+  ansible.builtin.debug:
+    msg:
+      - "racnode1 ({{ site_a_zone }}) and racnode2 ({{ site_b_zone }}) are up, cloud-init finished."
+      - "Shell: virtctl ssh --local-ssh -n {{ rac_namespace }} cloud-user@vm/racnode1"
+      - "Next: playbooks/oracle.yml (runs automatically from site.yml)."

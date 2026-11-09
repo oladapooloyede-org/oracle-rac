@@ -1,0 +1,105 @@
+# Shared ASM disks. Every one of these is attached to BOTH RAC VMs.
+# Hard requirements: volumeMode: Block and accessModes: ReadWriteMany.
+#
+#   OCR  : 3 x 10Gi  -> +OCR  (NORMAL redundancy => 3 voting files)
+#   DATA : 2 x 200Gi -> +DATA (EXTERNAL redundancy; storage layer protects data)
+#   RECO : 2 x 100Gi -> +RECO (EXTERNAL redundancy)
+#
+# Change storageClassName to your SAN CSI class if not using ODF.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr1
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: ocr}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr2
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: ocr}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr3
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: ocr}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data1
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: data}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 200Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data2
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: data}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 200Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-reco1
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: reco}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-reco2
+  namespace: oracle-rac
+  labels: {app: oracle-rac, asm-diskgroup: reco}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: ocs-rbd-rac-shared
+  resources:
+    requests:
+      storage: 100Gi

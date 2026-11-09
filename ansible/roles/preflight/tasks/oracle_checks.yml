@@ -1,0 +1,70 @@
+---
+# Checks before touching the guests: secrets, Oracle media, local tools, running VMs.
+
+- name: Check the Oracle passwords
+  ansible.builtin.assert:
+    that:
+      - oracle_grid_os_password | length > 0
+      - oracle_oracle_os_password | length > 0
+      # 8-30 chars, starts with a letter, has upper + lower + digit; only [A-Za-z0-9_#]
+      # because the values pass through response files, shells and SQL*Plus.
+      - oracle_asm_password is regex('^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z][A-Za-z0-9_#]{7,29}$')
+      - oracle_db_password is regex('^(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9])[A-Za-z][A-Za-z0-9_#]{7,29}$')
+    fail_msg: >-
+      Set vault_grid_os_password, vault_oracle_os_password, vault_asm_password and
+      vault_db_password in inventory/group_vars/all/vault.yml. ASM and DB passwords: 8-30
+      characters, starting with a letter, with upper case, lower case and a digit, using
+      only letters, digits, _ and #.
+    quiet: true
+  no_log: true
+
+- name: Check the Oracle zips are available
+  ansible.builtin.assert:
+    that: >-
+      item.url | length > 0 or
+      lookup('ansible.builtin.fileglob', item.path | expanduser) | length > 0
+    fail_msg: >-
+      {{ item.name }}: no URL set and {{ item.path }} not found. Download it from oracle.com
+      (19c, Linux x86-64, ZIP) and set oracle_{{ item.var }}_zip_local or oracle_{{ item.var }}_zip_url.
+    quiet: true
+  loop:
+    - {name: "{{ grid_zip_name }}", var: grid, path: "{{ oracle_grid_zip_local }}", url: "{{ oracle_grid_zip_url }}"}
+    - {name: "{{ db_zip_name }}", var: db, path: "{{ oracle_db_zip_local }}", url: "{{ oracle_db_zip_url }}"}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Check virtctl and the SSH private key
+  ansible.builtin.command: "{{ virtctl_bin }} version --client"
+  changed_when: false
+  register: _virtctl
+  failed_when: false
+
+- name: Fail if virtctl or the key is missing
+  ansible.builtin.assert:
+    that:
+      - _virtctl.rc == 0
+      - lookup('ansible.builtin.fileglob', rac_ssh_private_key_file | expanduser) | length > 0
+    fail_msg: >-
+      Ansible reaches the VMs through `virtctl port-forward`. Install virtctl (web console:
+      ? > Command Line Tools) and set rac_ssh_private_key_file to the key matching
+      rac_ssh_public_key_file (now: {{ rac_ssh_private_key_file }}).
+    quiet: true
+
+- name: Check both RAC VMs are running
+  kubernetes.core.k8s_info:
+    api_version: kubevirt.io/v1
+    kind: VirtualMachineInstance
+    namespace: "{{ rac_namespace }}"
+  register: _vmis
+
+- name: Fail if a VM isn't running
+  ansible.builtin.assert:
+    that: >-
+      _vmis.resources | selectattr('status.phase', 'defined')
+      | selectattr('status.phase', 'equalto', 'Running') | map(attribute='metadata.name')
+      | intersect(groups['rac_nodes']) | length == groups['rac_nodes'] | length
+    fail_msg: >-
+      racnode1 and racnode2 must be Running in {{ rac_namespace }}. Run playbooks/platform.yml first.
+      Running now: {{ _vmis.resources | selectattr('status.phase', 'defined')
+      | selectattr('status.phase', 'equalto', 'Running') | map(attribute='metadata.name') | list }}
+    quiet: true

@@ -1,0 +1,31 @@
+# ONLY needed if you use OpenShift Data Foundation (Ceph RBD) for the ASM disks.
+# SAN users: use your vendor CSI StorageClass instead, as long as it supports
+# volumeMode: Block + accessModes: ReadWriteMany (NetApp Trident, Portworx,
+# Pure, Dell PowerMax/PowerStore, IBM Block CSI, Hitachi, ...).
+#
+# Why a dedicated class: the default ODF RBD classes enable the
+# "exclusive-lock" image feature. With two RAC nodes writing to the same image
+# simultaneously, the lock ping-pongs between clients on every write and
+# throughput collapses. ASM disks only need "layering".
+#
+# Tip: start from `oc get sc ocs-storagecluster-ceph-rbd -o yaml` and change
+# only imageFeatures, so secrets/clusterID/pool match your install.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ocs-rbd-rac-shared
+provisioner: openshift-storage.rbd.csi.ceph.com
+parameters:
+  clusterID: openshift-storage
+  pool: ocs-storagecluster-cephblockpool
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate

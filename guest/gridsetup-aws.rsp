@@ -1,0 +1,46 @@
+# Oracle Grid Infrastructure 19c silent install - AWS paths (B and C)
+# eth0 = pod network (3 = do not use), eth1 = RAC public overlay, eth2 = interconnect overlay
+# Usage (as grid on racnode1, from the unzipped GRID_HOME):
+#   ./gridSetup.sh -silent -responseFile /tmp/gridsetup.rsp -applyRU /stage/<latest 19c GI RU>
+oracle.install.responseFileVersion=/oracle/install/rspfmt_crsinstall_response_schema_v19.0.0
+INVENTORY_LOCATION=/u01/app/oraInventory
+oracle.install.option=CRS_CONFIG
+ORACLE_BASE=/u01/app/grid
+
+oracle.install.asm.OSDBA=asmdba
+oracle.install.asm.OSOPER=asmoper
+oracle.install.asm.OSASM=asmadmin
+
+oracle.install.crs.config.scanType=LOCAL_SCAN
+oracle.install.crs.config.gpnp.scanName=rac-scan.rac.example.com
+oracle.install.crs.config.gpnp.scanPort=1521
+oracle.install.crs.config.ClusterConfiguration=STANDALONE
+oracle.install.crs.config.configureAsExtendedCluster=false
+oracle.install.crs.config.clusterName=ocp-rac
+oracle.install.crs.config.gpnp.configureGNS=false
+oracle.install.crs.config.autoConfigureClusterNodeVIP=false
+oracle.install.crs.config.clusterNodes=racnode1.rac.example.com:racnode1-vip.rac.example.com:HUB,racnode2.rac.example.com:racnode2-vip.rac.example.com:HUB
+
+# <iface>:<subnet>:<type>  1=public  5=ASM+private interconnect
+oracle.install.crs.config.networkInterfaceList=eth0:10.0.2.0:3,eth1:10.10.10.0:1,eth2:192.168.100.0:5
+
+oracle.install.crs.configureGIMR=false
+oracle.install.asm.configureGIMRDataDG=false
+oracle.install.crs.config.storageOption=FLEX_ASM_STORAGE
+oracle.install.crs.config.useIPMI=false
+
+oracle.install.asm.storageOption=ASM
+oracle.install.asm.SYSASMPassword=REPLACE_ME
+oracle.install.asm.monitorPassword=REPLACE_ME
+oracle.install.asm.diskGroup.name=OCR
+oracle.install.asm.diskGroup.redundancy=NORMAL
+oracle.install.asm.diskGroup.AUSize=4
+oracle.install.asm.diskGroup.disks=/dev/asm/ASM_OCR1,/dev/asm/ASM_OCR2,/dev/asm/ASM_OCR3
+oracle.install.asm.diskGroup.disksWithFailureGroupNames=/dev/asm/ASM_OCR1,,/dev/asm/ASM_OCR2,,/dev/asm/ASM_OCR3,
+oracle.install.asm.diskGroup.diskDiscoveryString=/dev/asm/*
+oracle.install.asm.configureAFD=false
+
+oracle.install.crs.configureRHPS=false
+oracle.install.crs.config.ignoreDownNodes=false
+oracle.install.config.managementOption=NONE
+oracle.install.crs.rootconfig.executeRootScript=false

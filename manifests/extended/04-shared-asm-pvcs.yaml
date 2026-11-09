@@ -1,0 +1,136 @@
+# Extended RAC shared ASM disks: every disk is attached to BOTH VMs, but each one
+# physically lives at ONE site (via its storage class). ASM mirrors across sites.
+#
+#   +OCR  NORMAL: ASM_OCR_A (SITEA) + ASM_OCR_B (SITEB) + ASM_OCR_Q (QUORUM, 3rd site)
+#         => 3 voting files; losing any one site leaves 2 of 3 votes.
+#   +DATA NORMAL: 2 disks per site, failure groups SITEA / SITEB
+#   +RECO NORMAL: 1 disk per site,  failure groups SITEA / SITEB
+#
+# Storage classes rac-site-a / rac-site-b / rac-site-quorum must each map to storage
+# that is physically in that site (see 01-ceph-site-pools-aws.yaml for AWS/ODF).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr-a
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: ocr, asm-failgroup: sitea}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-a
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr-b
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: ocr, asm-failgroup: siteb}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-b
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-ocr-q
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: ocr, asm-failgroup: quorum}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-quorum
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data-a1
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: data, asm-failgroup: sitea}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-a
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data-a2
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: data, asm-failgroup: sitea}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-a
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data-b1
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: data, asm-failgroup: siteb}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-b
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-data-b2
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: data, asm-failgroup: siteb}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-b
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-reco-a1
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: reco, asm-failgroup: sitea}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-a
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: asm-reco-b1
+  namespace: oracle-xrac
+  labels: {app: oracle-xrac, asm-diskgroup: reco, asm-failgroup: siteb}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: rac-site-b
+  resources:
+    requests:
+      storage: 100Gi

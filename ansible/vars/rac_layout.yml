@@ -1,0 +1,53 @@
+---
+# Fixed Extended RAC layout. The guest scripts (prepare-node.sh, create-db.sh,
+# create-diskgroups-extended.sh) assume these names and addresses, so change them
+# only together with those scripts.
+rac_domain: rac.example.com
+rac_public_subnet: 10.10.10.0
+rac_private_subnet: 192.168.100.0
+rac_scan_name: rac-scan
+rac_scan_ips: [10.10.10.31, 10.10.10.32, 10.10.10.33]
+
+rac_node_defs:
+  racnode1:
+    site: a
+    public_ip: 10.10.10.11
+    private_ip: 192.168.100.11
+    vip: 10.10.10.21
+    mac_suffix: "0b"
+  racnode2:
+    site: b
+    public_ip: 10.10.10.12
+    private_ip: 192.168.100.12
+    vip: 10.10.10.22
+    mac_suffix: "0c"
+
+# Storage class per site
+rac_site_storage_class:
+  a: rac-site-a
+  b: rac-site-b
+  q: rac-site-quorum
+
+# 9 shared ASM disks; every disk is attached to both VMs, each lives at one site.
+rac_asm_disks:
+  - {name: asm-ocr-a,   serial: ASM_OCR_A,   site: a, dg: ocr,  size: 10Gi,  iothread: false}
+  - {name: asm-ocr-b,   serial: ASM_OCR_B,   site: b, dg: ocr,  size: 10Gi,  iothread: false}
+  - {name: asm-ocr-q,   serial: ASM_OCR_Q,   site: q, dg: ocr,  size: 5Gi,   iothread: false}
+  - {name: asm-data-a1, serial: ASM_DATA_A1, site: a, dg: data, size: 100Gi, iothread: true}
+  - {name: asm-data-a2, serial: ASM_DATA_A2, site: a, dg: data, size: 100Gi, iothread: true}
+  - {name: asm-data-b1, serial: ASM_DATA_B1, site: b, dg: data, size: 100Gi, iothread: true}
+  - {name: asm-data-b2, serial: ASM_DATA_B2, site: b, dg: data, size: 100Gi, iothread: true}
+  - {name: asm-reco-a1, serial: ASM_RECO_A1, site: a, dg: reco, size: 100Gi, iothread: false}
+  - {name: asm-reco-b1, serial: ASM_RECO_B1, site: b, dg: reco, size: 100Gi, iothread: false}
+
+# Oracle homes (match prepare-node.sh)
+grid_home: /u01/app/19.0.0/grid
+grid_base: /u01/app/grid
+db_home: /u01/app/oracle/product/19.0.0/dbhome_1
+db_base: /u01/app/oracle
+ora_inventory: /u01/app/oraInventory
+ora_stage: /u01/stage
+grid_zip_name: LINUX.X64_193000_grid_home.zip
+db_zip_name: LINUX.X64_193000_db_home.zip
+oracle_env:
+  CV_ASSUME_DISTID: OEL7.8          # lets the 19.3 tools run on RHEL 8

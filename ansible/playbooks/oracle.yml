@@ -1,0 +1,42 @@
+---
+# Phase 2: Oracle 19c Grid Infrastructure + RAC database inside the two VMs.
+# Ansible reaches the VMs as cloud-user over SSH through `virtctl port-forward`
+# (see inventory/hosts.yml). Every step checks whether it's already done, so a
+# failed run can be fixed and re-run from the top.
+- name: Oracle - control node checks
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../vars/rac_layout.yml
+  tasks:
+    - name: Check settings, secrets and Oracle media
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: oracle_checks.yml
+      when: oracle_install | bool
+      tags: [always]
+
+- name: Oracle - install Grid Infrastructure and the RAC database
+  hosts: rac_nodes
+  gather_facts: false
+  order: inventory              # racnode1 first: root scripts must run there first
+  vars_files:
+    - ../vars/rac_layout.yml
+  pre_tasks:
+    - name: Stop here if oracle_install is false
+      ansible.builtin.meta: end_play
+      when: not (oracle_install | bool)
+      tags: [always]
+  roles:
+    - role: rac_guest_prep           # python, prepare-node.sh, reboot, scp wrapper, disk test
+      tags: [guest_prep]
+    - role: oracle_stage             # zips to /u01/stage on racnode1
+      tags: [stage]
+    - role: oracle_ssh_equivalence   # passwordless SSH for grid and oracle
+      tags: [ssh_equivalence]
+    - role: oracle_grid              # Grid Infrastructure + root scripts + config tools
+      tags: [grid]
+    - role: oracle_db                # DB software, site-mirrored disk groups, DBCA, app service
+      tags: [db]
+    - role: rac_validate
+      tags: [validate]

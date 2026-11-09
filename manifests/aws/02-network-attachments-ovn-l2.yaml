@@ -1,0 +1,42 @@
+# AWS replacement for 01-nncp-bridges.yaml + 02-network-attachments.yaml.
+#
+# Linux bridges on the host NIC don't work on AWS. The node has a single ENA
+# NIC already owned by br-ex, and the VPC drops frames from MACs/IPs it didn't
+# assign, so floating VIPs/SCAN via gratuitous ARP are impossible on the VPC.
+#
+# Instead, use OVN-Kubernetes layer-2 overlays: a virtual switch spanning all
+# nodes over Geneve. No "subnets" field = no IPAM and no IP port security, so
+# Clusterware can float VIP/SCAN addresses inside the overlay.
+# MTU: cluster MTU is 8901 (AWS jumbo 9001 minus Geneve). OVN defaults
+# secondary networks to 1400, so set it explicitly.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: rac-public
+  namespace: oracle-rac
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "oracle-rac-public",
+      "type": "ovn-k8s-cni-overlay",
+      "topology": "layer2",
+      "netAttachDefName": "oracle-rac/rac-public",
+      "mtu": 8900
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: rac-private
+  namespace: oracle-rac
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "oracle-rac-private",
+      "type": "ovn-k8s-cni-overlay",
+      "topology": "layer2",
+      "netAttachDefName": "oracle-rac/rac-private",
+      "mtu": 8900
+    }

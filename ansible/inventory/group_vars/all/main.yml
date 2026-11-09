@@ -1,0 +1,92 @@
+---
+# =============================================================================
+# Oracle Extended RAC on OpenShift Virtualization (AWS) - settings
+# Secrets live in inventory/group_vars/all/vault.yml (copy vault.yml.example, then
+# `ansible-vault encrypt inventory/group_vars/all/vault.yml`).
+# =============================================================================
+
+# --- Control node -------------------------------------------------------------
+# Cluster access: the k8s modules and virtctl both use $KUBECONFIG, else ~/.kube/config
+# (your current `oc login`). Log in as cluster-admin before running.
+virtctl_bin: virtctl
+rac_ssh_public_key_file: "~/.ssh/id_rsa.pub"     # injected into the VMs by cloud-init
+rac_ssh_private_key_file: "~/.ssh/id_rsa"        # used by Ansible to log in as cloud-user
+
+# --- Sites (availability zones) ----------------------------------------------
+# Empty = auto: the cluster's worker MachineSet zones, sorted (a, b, c).
+rac_site_a_zone: ""        # racnode1 + its storage (ASM failure group SITEA)
+rac_site_b_zone: ""        # racnode2 + its storage (ASM failure group SITEB)
+rac_quorum_zone: ""        # third voting file only (ASM QUORUM failure group)
+
+# --- Bare-metal workers for the RAC VMs ---------------------------------------
+# Cloned from the worker MachineSet of each zone; labelled oracle-rac=true, never tainted.
+# 2 per site = 1 runs the VM + 1 live-migration target. 1 per site = PoC: the VMs get
+# evictionStrategy None (no in-site migration target). Smallest/cheapest x86 metal in
+# us-east-2: m5zn.metal (48 vCPU / 192 GiB). Check the EC2 "Running On-Demand Standard"
+# vCPU quota first: m5.metal = 96 vCPU each, m5zn.metal = 48.
+rac_metal_instance_type_site_a: m5.metal
+rac_metal_instance_type_site_b: m5.metal
+rac_metal_replicas_per_site: 2
+
+# --- OpenShift Data Foundation -------------------------------------------------
+# machineset: create one dedicated ODF worker per zone (default IPI workers are too
+#             small for ODF: it needs ~8 vCPU / 24 GiB per storage node).
+# existing:   label one existing (non-RAC, non-control-plane) worker per zone.
+odf_node_mode: machineset
+odf_instance_type: m6i.4xlarge
+odf_osd_size: 512Gi                  # one OSD per zone, on EBS
+odf_osd_storage_class: gp3-csi
+odf_enable_console_plugin: true
+
+# Operator channels. Empty = the package's default channel in the catalog
+# (stable-4.<minor> for ODF, stable for OpenShift Virtualization).
+odf_channel: ""
+cnv_channel: ""
+
+# --- Per-site Ceph pools (AWS/ODF lab storage) --------------------------------
+# One OSD per zone in a default ODF install, so the site pools are size 1 and ASM's
+# cross-site mirror is the only redundancy. Not a Red Hat-supported ODF layout.
+rac_site_pool_size: 1
+
+# --- RAC VMs -----------------------------------------------------------------
+rac_namespace: oracle-xrac
+rac_vm_cores: 8
+rac_vm_memory: 32Gi
+rac_vm_root_size: 60Gi
+rac_vm_u01_size: 150Gi
+rac_vm_storage_class: ocs-storagecluster-ceph-rbd-virtualization
+rac_boot_datasource: rhel8
+# ClusterIP of the RAC DNS service (must be inside the cluster's service network).
+rac_dns_cluster_ip: 172.30.100.54
+# Empty = auto: LiveMigrate with 2+ metal workers per site, None with 1.
+rac_vm_eviction_strategy: ""
+
+# --- Oracle ------------------------------------------------------------------
+# false = stop after the platform and VMs are ready (install Oracle by hand, README 9.8).
+oracle_install: true
+oracle_create_database: true
+# Oracle 19.3 zips (download them yourself; Oracle requires a login). Either a path on
+# the control node, or an HTTP(S) URL the VM downloads from (for example an S3 presigned
+# URL: much faster than copying 6 GB through the API server). URL wins if set.
+oracle_grid_zip_local: "~/Downloads/LINUX.X64_193000_grid_home.zip"
+oracle_db_zip_local: "~/Downloads/LINUX.X64_193000_db_home.zip"
+oracle_grid_zip_url: ""
+oracle_db_zip_url: ""
+oracle_cluster_name: ocp-xrac
+# The database is the kit's RAC CDB "orcl" with PDB "pdb1" (names fixed in create-db.sh).
+oracle_db_total_memory_mb: 16384     # about half of rac_vm_memory
+oracle_reco_size_mb: 90000           # mirrored +RECO has ~100 GB usable
+# The unpatched 19.3 verifier only knows ntpd; RHEL 8 uses chronyd. gridSetup is retried
+# with -ignorePrereqFailure if its first run fails; runInstaller treats the NTP checks as
+# fatal (INS-13013), so it runs with -ignorePrereqFailure straight away.
+oracle_grid_retry_ignore_prereq: true
+oracle_db_ignore_prereq_failure: true
+oracle_run_cluvfy: true
+
+# --- Secrets (from vault.yml) -------------------------------------------------
+rhsm_activation_key: "{{ vault_rhsm_activation_key | default('') }}"
+rhsm_org_id: "{{ vault_rhsm_org_id | default('') }}"
+oracle_grid_os_password: "{{ vault_grid_os_password | default('') }}"
+oracle_oracle_os_password: "{{ vault_oracle_os_password | default('') }}"
+oracle_asm_password: "{{ vault_asm_password | default('') }}"
+oracle_db_password: "{{ vault_db_password | default('') }}"

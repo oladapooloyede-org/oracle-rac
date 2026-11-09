@@ -1,0 +1,11 @@
+---
+# Oracle Extended RAC on OpenShift Virtualization (AWS), end to end:
+#   ansible-playbook site.yml --ask-vault-pass
+# Or one phase at a time:
+#   ansible-playbook playbooks/platform.yml --ask-vault-pass
+#   ansible-playbook playbooks/oracle.yml   --ask-vault-pass
+- name: Platform
+  ansible.builtin.import_playbook: playbooks/platform.yml
+
+- name: Oracle
+  ansible.builtin.import_playbook: playbooks/oracle.yml

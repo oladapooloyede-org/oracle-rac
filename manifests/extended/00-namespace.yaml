@@ -1,0 +1,8 @@
+# Extended RAC lives in its own namespace so it can coexist with the
+# single-site cluster in oracle-rac (same VM names, separate overlays/IPs).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: oracle-xrac
+  labels:
+    app: oracle-xrac

@@ -1,0 +1,76 @@
+---
+# Passwordless SSH between racnode1 and racnode2 for grid and oracle (README 5.3 step 2).
+# Oracle's sshUserSetup.sh can't do this here: it needs SSH password logins, which RHEL
+# cloud images disable. Keys are moved through Ansible instead. Safe to re-run.
+
+- name: Create ~/.ssh for grid and oracle
+  ansible.builtin.file:
+    path: "/home/{{ item }}/.ssh"
+    state: directory
+    owner: "{{ item }}"
+    group: oinstall
+    mode: "0700"
+  loop: [grid, oracle]
+  become: true
+
+- name: Generate a key pair for grid and oracle
+  ansible.builtin.command: ssh-keygen -q -t rsa -b 3072 -N "" -f /home/{{ item }}/.ssh/id_rsa
+  args:
+    creates: /home/{{ item }}/.ssh/id_rsa
+  loop: [grid, oracle]
+  become: true
+  become_user: "{{ item }}"
+
+- name: Read the public keys
+  ansible.builtin.slurp:
+    src: /home/{{ item }}/.ssh/id_rsa.pub
+  loop: [grid, oracle]
+  register: _pub
+  become: true
+
+- name: Remember this node's keys
+  ansible.builtin.set_fact:
+    rac_user_pubkeys: "{{ dict(_pub.results | map(attribute='item') | zip(_pub.results | map(attribute='content') | map('b64decode') | map('trim'))) }}"
+
+- name: Authorize every node's key on every node
+  ansible.posix.authorized_key:
+    user: "{{ item.0 }}"
+    key: "{{ hostvars[item.1].rac_user_pubkeys[item.0] }}"
+    state: present
+  loop: "{{ ['grid', 'oracle'] | product(groups['rac_nodes']) | list }}"
+  loop_control:
+    label: "{{ item.0 }} <- {{ item.1 }}"
+  become: true
+
+# Trust every node's host key by short name, FQDN and IP, so ssh never prints a
+# first-contact prompt that would confuse the installer's checks.
+- name: Trust the nodes' host keys
+  ansible.builtin.shell: |
+    set -e
+    kh=~/.ssh/known_hosts
+    touch "$kh"
+    before=$(sort -u "$kh" | md5sum)
+    ssh-keyscan -T 10 {{ _hosts | join(' ') }} 2>/dev/null >> "$kh"
+    sort -u -o "$kh" "$kh"
+    chmod 600 "$kh"
+    [ "$(sort -u "$kh" | md5sum)" = "$before" ] && echo unchanged || echo changed
+  vars:
+    _hosts: >-
+      {{ groups['rac_nodes'] + (groups['rac_nodes'] | map('regex_replace', '$', '.' ~ rac_domain) | list)
+         + (groups['rac_nodes'] | map('extract', rac_node_defs) | map(attribute='public_ip') | list) }}
+  loop: [grid, oracle]
+  register: _kh
+  changed_when: "'changed' in _kh.stdout_lines"
+  become: true
+  become_user: "{{ item }}"
+
+- name: Test every node-to-node login without a password
+  ansible.builtin.command: >-
+    ssh -o BatchMode=yes -o ConnectTimeout=10 {{ item.1 }} hostname
+  loop: >-
+    {{ ['grid', 'oracle'] | product(groups['rac_nodes'] + (groups['rac_nodes'] | map('regex_replace', '$', '.' ~ rac_domain) | list)) | list }}
+  loop_control:
+    label: "{{ item.0 }}@{{ inventory_hostname }} -> {{ item.1 }}"
+  changed_when: false
+  become: true
+  become_user: "{{ item.0 }}"

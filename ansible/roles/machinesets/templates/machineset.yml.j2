@@ -1,0 +1,23 @@
+{#- A MachineSet cloned from the zone's worker MachineSet (`src`), with a new name,
+    instance type, replica count and node labels, and no taints. A NoSchedule taint
+    would also keep virt-handler and the ODF CSI node plugins off the node. -#}
+{%- set src = worker_ms_by_zone[ms.zone] -%}
+{%- set name = infra_id ~ '-' ~ ms.purpose ~ '-' ~ ms.zone -%}
+{%- set tmpl_spec = src.spec.template.spec | dict2items | rejectattr('key', 'in', ['taints', 'metadata', 'providerSpec']) | items2dict -%}
+apiVersion: machine.openshift.io/v1beta1
+kind: MachineSet
+metadata:
+  name: {{ name }}
+  namespace: openshift-machine-api
+  labels: {{ src.metadata.labels | default({}) | combine({'machine.openshift.io/cluster-api-cluster': infra_id}) | to_json }}
+spec:
+  replicas: {{ ms.replicas }}
+  selector:
+    matchLabels: {{ src.spec.selector.matchLabels | combine({'machine.openshift.io/cluster-api-machineset': name}) | to_json }}
+  template:
+    metadata:
+      labels: {{ src.spec.template.metadata.labels | combine({'machine.openshift.io/cluster-api-machineset': name}) | to_json }}
+    spec: {{ tmpl_spec | combine({
+        'metadata': {'labels': ms.node_labels},
+        'providerSpec': {'value': src.spec.template.spec.providerSpec.value | combine({'instanceType': ms.instance_type})}
+      }) | to_json }}

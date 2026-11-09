@@ -1,0 +1,9 @@
+# Generated per cluster / per user - never commit
+manifests/07-vm-racnode2.yaml
+manifests/aws/07-vm-racnode2.yaml
+manifests/extended/07-vm-racnode2.yaml
+manifests/aws/00-machineset-metal*.yaml
+# Ansible secrets and cache
+ansible/inventory/group_vars/all/vault.yml
+ansible/.cache/
+.DS_Store

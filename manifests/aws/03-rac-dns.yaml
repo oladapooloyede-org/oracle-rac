@@ -1,0 +1,107 @@
+# In-cluster DNS for the RAC zone (SCAN must resolve to 3 IPs from DNS).
+# The VMs reach it on their pod-network NIC via a fixed ClusterIP; all other
+# names are forwarded to the cluster DNS, which also resolves internet names.
+# Image = the CoreDNS build OpenShift itself runs (from ds/dns-default); refresh
+# it after cluster upgrades with:
+#   oc get ds dns-default -n openshift-dns -o jsonpath='{.spec.template.spec.containers[0].image}'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rac-dns
+  namespace: oracle-rac
+data:
+  # Forward AND reverse zones. The reverse zones matter: the Oracle installer looks up
+  # each node's IP in reverse to get its canonical name. Without them, PTR queries go
+  # upstream to the AWS resolver, which answers ip-10-10-10-11.us-east-2.compute.internal,
+  # and gridSetup aborts with INS-40954 ("racnode1.us-east-2.compute.internal did not
+  # resolve to an IP address").
+  Corefile: |
+    rac.example.com:5353 {
+        file /etc/coredns/rac.example.com.zone
+        log
+        errors
+    }
+    10.10.10.in-addr.arpa:5353 {
+        file /etc/coredns/10.10.10.in-addr.arpa.zone
+        errors
+    }
+    100.168.192.in-addr.arpa:5353 {
+        file /etc/coredns/100.168.192.in-addr.arpa.zone
+        errors
+    }
+    .:5353 {
+        forward . 172.30.0.10
+        cache 30
+        errors
+    }
+  rac.example.com.zone: |
+    $TTL 300
+    @   IN SOA ns1.rac.example.com. admin.rac.example.com. 2026110301 3600 600 604800 300
+        IN NS  ns1.rac.example.com.
+    ns1             IN A 172.30.100.53
+    racnode1        IN A 10.10.10.11
+    racnode2        IN A 10.10.10.12
+    racnode1-vip    IN A 10.10.10.21
+    racnode2-vip    IN A 10.10.10.22
+    rac-scan        IN A 10.10.10.31
+    rac-scan        IN A 10.10.10.32
+    rac-scan        IN A 10.10.10.33
+    racnode1-priv   IN A 192.168.100.11
+    racnode2-priv   IN A 192.168.100.12
+  10.10.10.in-addr.arpa.zone: |
+    $TTL 300
+    @   IN SOA ns1.rac.example.com. admin.rac.example.com. 2026110301 3600 600 604800 300
+        IN NS  ns1.rac.example.com.
+    11  IN PTR racnode1.rac.example.com.
+    12  IN PTR racnode2.rac.example.com.
+    21  IN PTR racnode1-vip.rac.example.com.
+    22  IN PTR racnode2-vip.rac.example.com.
+    31  IN PTR rac-scan.rac.example.com.
+    32  IN PTR rac-scan.rac.example.com.
+    33  IN PTR rac-scan.rac.example.com.
+  100.168.192.in-addr.arpa.zone: |
+    $TTL 300
+    @   IN SOA ns1.rac.example.com. admin.rac.example.com. 2026110301 3600 600 604800 300
+        IN NS  ns1.rac.example.com.
+    11  IN PTR racnode1-priv.rac.example.com.
+    12  IN PTR racnode2-priv.rac.example.com.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rac-dns
+  namespace: oracle-rac
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: rac-dns}
+  template:
+    metadata:
+      labels: {app: rac-dns}
+    spec:
+      containers:
+        - name: coredns
+          image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:bf82eaafbb2f0f219d6acb0cad9bb903d04ccc4d4ca086d4d0e019d551ed55cc
+          command: ["coredns", "-conf", "/etc/coredns/Corefile"]
+          ports:
+            - {name: dns, containerPort: 5353, protocol: UDP}
+            - {name: dns-tcp, containerPort: 5353, protocol: TCP}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/coredns, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: rac-dns}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rac-dns
+  namespace: oracle-rac
+spec:
+  clusterIP: 172.30.100.53   # inside serviceNetwork 172.30.0.0/16; referenced by the VMs
+  selector: {app: rac-dns}
+  ports:
+    - {name: dns, port: 53, targetPort: 5353, protocol: UDP}
+    - {name: dns-tcp, port: 53, targetPort: 5353, protocol: TCP}

@@ -1,0 +1,28 @@
+; Example BIND zone for the RAC public network. Load into your corporate DNS
+; (or any DNS the VMs point at - 10.10.10.53 in the VM cloud-init).
+; The SCAN name MUST resolve to 3 addresses round-robin from DNS, not /etc/hosts.
+$TTL 300
+@   IN SOA ns1.rac.example.com. admin.rac.example.com. (
+        2026102101 ; serial
+        3600       ; refresh
+        600        ; retry
+        604800     ; expire
+        300 )      ; minimum
+    IN NS  ns1.rac.example.com.
+ns1             IN A 10.10.10.53
+
+; Node public IPs (static, set by cloud-init)
+racnode1        IN A 10.10.10.11
+racnode2        IN A 10.10.10.12
+
+; Node VIPs (owned and floated by Clusterware - do NOT configure in the guest)
+racnode1-vip    IN A 10.10.10.21
+racnode2-vip    IN A 10.10.10.22
+
+; SCAN (owned by Clusterware)
+rac-scan        IN A 10.10.10.31
+rac-scan        IN A 10.10.10.32
+rac-scan        IN A 10.10.10.33
+
+; Reverse lookups are required too: load 10.10.10.in-addr.arpa.zone (same folder).
+; Private interconnect (192.168.100.0/24) is NOT in DNS; it goes in /etc/hosts.

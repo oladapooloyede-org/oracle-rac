@@ -1,0 +1,235 @@
+---
+# README 9.8 step 4: Grid Infrastructure. Each step checks whether it's already done.
+- name: Read the Grid state
+  ansible.builtin.shell: |
+    inv={{ ora_inventory }}/ContentsXML/inventory.xml
+    [ -f $inv ] && grep -q 'LOC="{{ grid_home }}"' $inv && echo sw=yes || echo sw=no
+    {{ grid_home }}/bin/crsctl check crs 2>/dev/null | grep -q CRS-4537 && echo crs=up || echo crs=down
+    [ -f {{ grid_base }}/.oracle-rac-kit.configtools ] && echo cfg=yes || echo cfg=no
+  become: true
+  register: _gstate
+  changed_when: false
+
+- name: Record the Grid state
+  ansible.builtin.set_fact:
+    grid_sw_installed: "{{ 'sw=yes' in hostvars['racnode1']._gstate.stdout_lines }}"
+    grid_crs_up: "{{ 'crs=up' in _gstate.stdout_lines }}"
+    grid_configured: "{{ 'cfg=yes' in hostvars['racnode1']._gstate.stdout_lines }}"
+
+# --- Software -----------------------------------------------------------------------
+- name: Unpack Grid into {{ grid_home }} (as grid, a few minutes)
+  ansible.builtin.command: unzip -q {{ ora_stage }}/{{ grid_zip_name }} -d {{ grid_home }}
+  args:
+    creates: "{{ grid_home }}/gridSetup.sh"
+  become: true
+  become_user: grid
+  async: 1800
+  poll: 15
+  when: inventory_hostname == 'racnode1'
+
+- name: Check the release supports the quorum failure group parameter
+  ansible.builtin.command: grep -q quorumFailureGroupNames {{ grid_home }}/install/response/gridsetup.rsp
+  changed_when: false
+  when: inventory_hostname == 'racnode1'
+
+- name: Write the response file (passwords; readable by grid only)
+  ansible.builtin.template:
+    src: gridsetup-extended.rsp.j2
+    dest: /home/grid/gridsetup-extended.rsp
+    owner: grid
+    group: oinstall
+    mode: "0600"
+  become: true
+  diff: false
+  when: inventory_hostname == 'racnode1'
+
+# --- cvuqdisk (cluvfy and ASM need it; PRVG-11550 without) --------------------------
+- name: Check cvuqdisk
+  ansible.builtin.command: rpm -q cvuqdisk
+  register: _cvuq
+  changed_when: false
+  failed_when: false
+
+- name: Fetch the cvuqdisk RPM from racnode1's Grid home
+  ansible.builtin.fetch:
+    src: "{{ grid_home }}/cv/rpm/cvuqdisk-1.0.10-1.rpm"
+    dest: "{{ inventory_dir }}/../.cache/cvuqdisk-1.0.10-1.rpm"
+    flat: true
+  when:
+    - inventory_hostname == 'racnode1'
+    - groups['rac_nodes'] | map('extract', hostvars, ['_cvuq', 'rc']) | select('ne', 0) | list | length > 0
+
+- name: Copy it to the nodes that need it
+  ansible.builtin.copy:
+    src: "{{ inventory_dir }}/../.cache/cvuqdisk-1.0.10-1.rpm"
+    dest: /tmp/cvuqdisk-1.0.10-1.rpm
+    mode: "0644"
+  when: _cvuq.rc != 0
+
+- name: Install cvuqdisk
+  ansible.builtin.command: rpm -Uvh /tmp/cvuqdisk-1.0.10-1.rpm
+  environment:
+    CVUQDISK_GRP: oinstall
+  become: true
+  when: _cvuq.rc != 0
+  changed_when: true
+
+# --- Pre-checks (informational) ---------------------------------------------------
+- name: Run cluvfy pre-checks (informational, a few minutes)
+  ansible.builtin.command: >-
+    {{ grid_home }}/runcluvfy.sh stage -pre crsinst -n {{ groups['rac_nodes'] | join(',') }}
+    -networks "eth1:{{ rac_public_subnet }}:PUBLIC/eth2:{{ rac_private_subnet }}:cluster_interconnect"
+  environment: "{{ oracle_env }}"
+  become: true
+  become_user: grid
+  register: _cluvfy
+  changed_when: false
+  failed_when: false
+  async: 1800
+  poll: 15
+  when: inventory_hostname == 'racnode1' and oracle_run_cluvfy | bool and not grid_sw_installed
+
+- name: Show the cluvfy result
+  ansible.builtin.debug:
+    msg: >-
+      {{ (_cluvfy.stdout_lines | select('search', 'FAILED|PRV[FG]-|successful|unsuccessful') | list)[-25:] }}
+  when: _cluvfy is not skipped and _cluvfy.stdout_lines is defined
+
+# --- gridSetup ----------------------------------------------------------------------
+# Exit codes: 0 = success, 6 = success with warnings (e.g. the 19.3 verifier missing
+# ntpd, cvuqdisk signature checks on blank disks). Anything else failed.
+- name: Install Grid Infrastructure (gridSetup.sh -silent, 5-15 minutes)
+  ansible.builtin.command: >-
+    {{ grid_home }}/gridSetup.sh -silent -responseFile /home/grid/gridsetup-extended.rsp
+  args:
+    chdir: "{{ grid_home }}"
+  environment: "{{ oracle_env }}"
+  become: true
+  become_user: grid
+  register: _gridsetup
+  failed_when: false
+  changed_when: true
+  async: 3600
+  poll: 30
+  when: inventory_hostname == 'racnode1' and not grid_sw_installed
+
+- name: Retry with -ignorePrereqFailure (unpatched 19.3 on RHEL 8)
+  ansible.builtin.command: >-
+    {{ grid_home }}/gridSetup.sh -silent -ignorePrereqFailure -responseFile /home/grid/gridsetup-extended.rsp
+  args:
+    chdir: "{{ grid_home }}"
+  environment: "{{ oracle_env }}"
+  become: true
+  become_user: grid
+  register: _gridsetup_retry
+  failed_when: false
+  changed_when: true
+  async: 3600
+  poll: 30
+  when:
+    - inventory_hostname == 'racnode1'
+    - not grid_sw_installed
+    - oracle_grid_retry_ignore_prereq | bool
+    - _gridsetup.rc | default(0) not in [0, 6]
+
+- name: Check gridSetup succeeded
+  ansible.builtin.assert:
+    that: _final.rc | default(0) in [0, 6]
+    fail_msg:
+      - "gridSetup.sh exited {{ _final.rc | default('?') }}. Last lines:"
+      - "{{ (_final.stdout_lines | default([]))[-30:] }}"
+      - "Log: sudo grep -E 'SEVERE|INS-' {{ ora_inventory }}/logs/GridSetupActions*/gridSetupActions*.log (or /tmp/GridSetupActions*)"
+    quiet: true
+  vars:
+    _final: "{{ _gridsetup_retry if (_gridsetup_retry is not skipped) else _gridsetup }}"
+  when: inventory_hostname == 'racnode1' and not grid_sw_installed
+
+# --- Root scripts: racnode1 first and only when it has finished, then racnode2 ------
+# any_errors_fatal: if racnode1's root.sh fails, racnode2's must not run.
+- name: Run orainstRoot.sh and root.sh on racnode1 (10-20 minutes)
+  ansible.builtin.shell: |
+    set -e
+    [ -f /etc/oraInst.loc ] || {{ ora_inventory }}/orainstRoot.sh
+    {{ grid_home }}/root.sh
+  become: true
+  register: _root1
+  async: 3600
+  poll: 30
+  any_errors_fatal: true
+  when: inventory_hostname == 'racnode1' and not grid_crs_up
+
+- name: Run orainstRoot.sh and root.sh on racnode2 (5-15 minutes)
+  ansible.builtin.shell: |
+    set -e
+    [ -f /etc/oraInst.loc ] || {{ ora_inventory }}/orainstRoot.sh
+    {{ grid_home }}/root.sh
+  become: true
+  register: _root2
+  async: 3600
+  poll: 30
+  any_errors_fatal: true
+  when: inventory_hostname == 'racnode2' and not grid_crs_up
+
+- name: Check Clusterware runs on both nodes
+  ansible.builtin.command: "{{ grid_home }}/bin/crsctl check cluster -all"
+  become: true
+  register: _cluster
+  changed_when: false
+  failed_when: _cluster.stdout_lines | select('search', 'CRS-4537') | list | length < groups['rac_nodes'] | length
+  run_once: true
+  delegate_to: racnode1
+
+# --- Configuration assistants -----------------------------------------------------
+# On the unpatched 19.3 base this usually ends with INS-43080 because the final cvu
+# check looks for ntpd (RHEL 8 uses chronyd). Harmless: the checks below decide.
+- name: Run the configuration tools (gridSetup.sh -executeConfigTools)
+  ansible.builtin.command: >-
+    {{ grid_home }}/gridSetup.sh -executeConfigTools -silent -responseFile /home/grid/gridsetup-extended.rsp
+  args:
+    chdir: "{{ grid_home }}"
+  environment: "{{ oracle_env }}"
+  become: true
+  become_user: grid
+  register: _cfgtools
+  failed_when: false
+  changed_when: true
+  async: 3600
+  poll: 30
+  when: inventory_hostname == 'racnode1' and not grid_configured
+
+- name: Check ASM, the SCAN listeners and the voting files
+  ansible.builtin.shell: |
+    set -o pipefail
+    export ORACLE_HOME={{ grid_home }}
+    echo "asm: $($ORACLE_HOME/bin/srvctl status asm | tr '\n' ' ')"
+    echo "scan: $($ORACLE_HOME/bin/srvctl status scan_listener | grep -c 'is running')"
+    echo "votes: $($ORACLE_HOME/bin/crsctl query css votedisk | grep -c ONLINE)"
+    echo "ctss: $($ORACLE_HOME/bin/crsctl check ctss | tr '\n' ' ')"
+  environment: "{{ oracle_env }}"
+  become: true
+  become_user: grid
+  register: _gcheck
+  changed_when: false
+  when: inventory_hostname == 'racnode1'
+
+- name: Fail if Grid isn't healthy
+  ansible.builtin.assert:
+    that:
+      - "_gcheck.stdout is search('asm: ASM is running on')"
+      - "_gcheck.stdout is search('scan: [1-9]')"
+      - "_gcheck.stdout is search('votes: 3')"
+    fail_msg:
+      - "{{ _gcheck.stdout_lines }}"
+      - "Config tools output (last lines): {{ (_cfgtools.stdout_lines | default([]))[-20:] }}"
+    success_msg: "{{ _gcheck.stdout_lines }}"
+  when: inventory_hostname == 'racnode1'
+
+- name: Remember the config tools are done
+  ansible.builtin.file:
+    path: "{{ grid_base }}/.oracle-rac-kit.configtools"
+    state: touch
+    owner: grid
+    group: oinstall
+    mode: "0644"
+  become: true
+  when: inventory_hostname == 'racnode1' and not grid_configured

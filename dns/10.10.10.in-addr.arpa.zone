@@ -1,0 +1,18 @@
+; Reverse zone for the RAC public network (Path A: load into your DNS server).
+; The Oracle installer resolves each node's IP back to a name; without these PTR
+; records it can derive the wrong canonical host name and abort (INS-40954).
+$TTL 300
+@   IN SOA ns1.rac.example.com. admin.rac.example.com. (
+        2026110301 ; serial
+        3600       ; refresh
+        600        ; retry
+        604800     ; expire
+        300 )      ; minimum
+    IN NS  ns1.rac.example.com.
+11  IN PTR racnode1.rac.example.com.
+12  IN PTR racnode2.rac.example.com.
+21  IN PTR racnode1-vip.rac.example.com.
+22  IN PTR racnode2-vip.rac.example.com.
+31  IN PTR rac-scan.rac.example.com.
+32  IN PTR rac-scan.rac.example.com.
+33  IN PTR rac-scan.rac.example.com.

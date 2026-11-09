@@ -1,0 +1,118 @@
+# Extended RAC on AWS with ODF: one Ceph pool per "site" (availability zone).
+#
+# ASM must mirror between two INDEPENDENT storage sites. A normal ODF pool spreads
+# every block across all zones, so "site A" and "site B" disks would share the same
+# failure domain. These pools pin each pool's data to the OSDs of one zone, using
+# crushRoot = that zone's CRUSH bucket.
+#
+#   rac-site-a       -> OSDs in site A (us-east-2a)   ASM failure group SITEA
+#   rac-site-b       -> OSDs in site B (us-east-2b)   ASM failure group SITEB
+#   rac-site-quorum  -> OSDs in site C (us-east-2c)   ASM QUORUM failure group (3rd voting file)
+#
+# BEFORE APPLYING: confirm the CRUSH bucket names and OSDs per zone:
+#   oc patch storagecluster ocs-storagecluster -n openshift-storage --type merge -p '{"spec":{"enableCephTools":true}}'
+#   oc rsh -n openshift-storage deploy/rook-ceph-tools ceph osd tree
+# Set each crushRoot to the bucket that holds that zone's OSDs.
+#
+# LAB ONLY: a default ODF install on AWS has ONE OSD per zone, so these pools are
+# size 1 (no copy inside the site; ASM's cross-site mirror is the only redundancy,
+# and a single OSD restart takes that site's disks offline until it returns).
+# Custom crushRoot pools are not a Red Hat-supported ODF configuration. For
+# production use site-local SAN/array storage per site (see the README).
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: rac-site-a
+  namespace: openshift-storage
+spec:
+  crushRoot: us-east-2a          # CRUSH bucket of site A - verify with `ceph osd tree`
+  failureDomain: host
+  replicated:
+    size: 1                      # raise to 2+ if the zone has OSDs on 2+ hosts
+    requireSafeReplicaSize: false
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: rac-site-b
+  namespace: openshift-storage
+spec:
+  crushRoot: us-east-2b          # CRUSH bucket of site B - verify with `ceph osd tree`
+  failureDomain: host
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: rac-site-quorum
+  namespace: openshift-storage
+spec:
+  crushRoot: us-east-2c          # CRUSH bucket of site C - verify with `ceph osd tree`
+  failureDomain: host
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false
+---
+# Storage classes: same settings as 03-storageclass-odf-rac.yaml (layering only,
+# no exclusive-lock, so two RAC nodes can write the same image), one per pool.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rac-site-a
+provisioner: openshift-storage.rbd.csi.ceph.com
+parameters:
+  clusterID: openshift-storage
+  pool: rac-site-a
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rac-site-b
+provisioner: openshift-storage.rbd.csi.ceph.com
+parameters:
+  clusterID: openshift-storage
+  pool: rac-site-b
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rac-site-quorum
+provisioner: openshift-storage.rbd.csi.ceph.com
+parameters:
+  clusterID: openshift-storage
+  pool: rac-site-quorum
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate

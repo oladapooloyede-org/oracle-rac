@@ -1,0 +1,195 @@
+---
+# Read-only discovery of the cluster plus input validation. Sets the facts the other
+# platform roles use (infra_id, site zones, source MachineSets, DNS settings).
+
+- name: Check the kubernetes Python library on the control node
+  ansible.builtin.command: "{{ ansible_playbook_python }} -c 'import kubernetes'"
+  changed_when: false
+  failed_when: false
+  register: _pylib
+
+- name: Fail if the kubernetes library is missing
+  ansible.builtin.assert:
+    that: _pylib.rc == 0
+    fail_msg: "Install it for the Python that runs Ansible: {{ ansible_playbook_python }} -m pip install kubernetes"
+    quiet: true
+
+- name: Read the cluster infrastructure
+  kubernetes.core.k8s_info:
+    api_version: config.openshift.io/v1
+    kind: Infrastructure
+    name: cluster
+  register: _infra
+
+- name: Check this is OpenShift on AWS
+  ansible.builtin.assert:
+    that:
+      - _infra.resources | length == 1
+      - _infra.resources[0].status.platformStatus.type == 'AWS'
+    fail_msg: >-
+      This playbook targets OpenShift on AWS (bare-metal EC2 workers, ODF on EBS).
+      Found platform: {{ _infra.resources[0].status.platformStatus.type | default('unknown (not logged in?)') }}
+    quiet: true
+
+- name: Read cluster version, service network and cluster DNS
+  kubernetes.core.k8s_info:
+    api_version: "{{ item.api }}"
+    kind: "{{ item.kind }}"
+    name: "{{ item.name }}"
+    namespace: "{{ item.ns | default(omit) }}"
+  loop:
+    - {api: config.openshift.io/v1, kind: ClusterVersion, name: version}
+    - {api: config.openshift.io/v1, kind: Network, name: cluster}
+    - {api: v1, kind: Service, name: dns-default, ns: openshift-dns}
+    - {api: apps/v1, kind: DaemonSet, name: dns-default, ns: openshift-dns}
+  loop_control:
+    label: "{{ item.kind }}/{{ item.name }}"
+  register: _cluster
+
+- name: Record cluster facts
+  ansible.builtin.set_fact:
+    infra_id: "{{ _infra.resources[0].status.infrastructureName }}"
+    aws_region: "{{ _infra.resources[0].status.platformStatus.aws.region }}"
+    cluster_version: "{{ _cluster.results[0].resources[0].status.desired.version }}"
+    cluster_service_network: "{{ _cluster.results[1].resources[0].spec.serviceNetwork[0] }}"
+    cluster_dns_ip: "{{ _cluster.results[2].resources[0].spec.clusterIP }}"
+    # Run the RAC DNS with the CoreDNS build this cluster already uses
+    coredns_image: >-
+      {{ (_cluster.results[3].resources[0].spec.template.spec.containers
+          | selectattr('name', 'equalto', 'dns') | first).image }}
+
+- name: Check the RAC DNS ClusterIP is inside the service network
+  ansible.builtin.assert:
+    that: >-
+      cluster_service_network != '172.30.0.0/16' or rac_dns_cluster_ip is match('^172\.30\.')
+    fail_msg: >-
+      rac_dns_cluster_ip {{ rac_dns_cluster_ip }} is outside the service network
+      {{ cluster_service_network }}. Set rac_dns_cluster_ip to a free address inside it.
+    quiet: true
+
+- name: Warn if the service network isn't the default
+  ansible.builtin.debug:
+    msg: >-
+      Service network is {{ cluster_service_network }} (not 172.30.0.0/16). Make sure
+      rac_dns_cluster_ip ({{ rac_dns_cluster_ip }}) is a free address inside it.
+  when: cluster_service_network != '172.30.0.0/16'
+
+- name: List MachineSets
+  kubernetes.core.k8s_info:
+    api_version: machine.openshift.io/v1beta1
+    kind: MachineSet
+    namespace: openshift-machine-api
+  register: _ms
+
+# Source MachineSet per zone: an ordinary worker MachineSet (not one this playbook
+# created: those carry the oracle-rac or ODF node label).
+- name: Find the worker MachineSet of each zone
+  ansible.builtin.set_fact:
+    worker_ms_by_zone: >-
+      {{ worker_ms_by_zone | default({}) | combine({_zone: item})
+         if _zone not in (worker_ms_by_zone | default({})) else worker_ms_by_zone | default({}) }}
+  vars:
+    _zone: "{{ item.spec.template.spec.providerSpec.value.placement.availabilityZone | default('') }}"
+    _node_labels: "{{ (item.spec.template.spec.metadata | default({})).labels | default({}) }}"
+  loop: "{{ _ms.resources | sort(attribute='metadata.name') }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when:
+    - _zone | length > 0
+    - item.spec.template.metadata.labels['machine.openshift.io/cluster-api-machine-role'] | default('') == 'worker'
+    - "'oracle-rac' not in _node_labels"
+    - "'cluster.ocs.openshift.io/openshift-storage' not in _node_labels"
+
+- name: Pick the sites
+  ansible.builtin.set_fact:
+    site_a_zone: "{{ rac_site_a_zone or _zones[0] | default('') }}"
+    site_b_zone: "{{ rac_site_b_zone or _zones[1] | default('') }}"
+    quorum_zone: "{{ rac_quorum_zone or _zones[2] | default('') }}"
+    rac_eviction_strategy: >-
+      {{ rac_vm_eviction_strategy or ('LiveMigrate' if rac_metal_replicas_per_site | int >= 2 else 'None') }}
+  vars:
+    _zones: "{{ (worker_ms_by_zone | default({})).keys() | sort }}"
+
+- name: Check three distinct zones, each with a worker MachineSet to clone
+  ansible.builtin.assert:
+    that:
+      - site_a_zone | length > 0
+      - site_b_zone | length > 0
+      - quorum_zone | length > 0
+      - "[site_a_zone, site_b_zone, quorum_zone] | unique | length == 3"
+      - site_a_zone in worker_ms_by_zone
+      - site_b_zone in worker_ms_by_zone
+      - quorum_zone in worker_ms_by_zone
+    fail_msg: >-
+      Extended RAC needs three availability zones (site A, site B, quorum site), each with
+      a worker MachineSet to clone. Worker MachineSet zones found:
+      {{ (worker_ms_by_zone | default({})).keys() | sort | join(', ') or 'none' }}.
+      Chosen: A={{ site_a_zone }} B={{ site_b_zone }} quorum={{ quorum_zone }}.
+    quiet: true
+
+# Defined here (not in the machinesets role) so --tags odf / cnv can still wait for them.
+- name: Define the MachineSets this playbook manages
+  ansible.builtin.set_fact:
+    rac_machinesets: "{{ _metal + (_odf if odf_node_mode == 'machineset' else []) }}"
+  vars:
+    _metal:
+      - {purpose: rac-metal, zone: "{{ site_a_zone }}", replicas: "{{ rac_metal_replicas_per_site | int }}",
+         instance_type: "{{ rac_metal_instance_type_site_a }}", node_labels: {oracle-rac: "true"}}
+      - {purpose: rac-metal, zone: "{{ site_b_zone }}", replicas: "{{ rac_metal_replicas_per_site | int }}",
+         instance_type: "{{ rac_metal_instance_type_site_b }}", node_labels: {oracle-rac: "true"}}
+    _odf_labels: {cluster.ocs.openshift.io/openshift-storage: ""}
+    _odf:
+      - {purpose: odf, zone: "{{ site_a_zone }}", replicas: 1, instance_type: "{{ odf_instance_type }}", node_labels: "{{ _odf_labels }}"}
+      - {purpose: odf, zone: "{{ site_b_zone }}", replicas: 1, instance_type: "{{ odf_instance_type }}", node_labels: "{{ _odf_labels }}"}
+      - {purpose: odf, zone: "{{ quorum_zone }}", replicas: 1, instance_type: "{{ odf_instance_type }}", node_labels: "{{ _odf_labels }}"}
+
+- name: Check odf_node_mode
+  ansible.builtin.assert:
+    that: odf_node_mode in ['machineset', 'existing']
+    fail_msg: "odf_node_mode must be 'machineset' or 'existing' (now: {{ odf_node_mode }})"
+    quiet: true
+
+- name: Check the inputs the VMs need (cloud-init)
+  ansible.builtin.assert:
+    that:
+      - lookup('ansible.builtin.fileglob', rac_ssh_public_key_file | expanduser) | length > 0
+      - rhsm_activation_key | length > 0
+      - rhsm_org_id | string | length > 0
+    fail_msg: >-
+      Set rac_ssh_public_key_file to an existing public key (now: {{ rac_ssh_public_key_file }}),
+      and vault_rhsm_activation_key / vault_rhsm_org_id in inventory/group_vars/all/vault.yml
+      (copy vault.yml.example). Without a subscription the guests can't install the Oracle
+      prerequisites, and cloud-init only runs on first boot.
+    quiet: true
+
+- name: Estimate the vCPUs this adds (EC2 "Running On-Demand Standard" quota)
+  ansible.builtin.debug:
+    msg:
+      - "Cluster {{ infra_id }} ({{ cluster_version }}), region {{ aws_region }}"
+      - "Site A = {{ site_a_zone }} (racnode1), site B = {{ site_b_zone }} (racnode2), quorum = {{ quorum_zone }}"
+      - "RAC metal workers: {{ rac_metal_replicas_per_site }} x {{ rac_metal_instance_type_site_a }} in {{ site_a_zone }},
+         {{ rac_metal_replicas_per_site }} x {{ rac_metal_instance_type_site_b }} in {{ site_b_zone }}"
+      - "ODF nodes: {{ ('3 x ' ~ odf_instance_type ~ ' (one per zone)') if odf_node_mode == 'machineset' else 'existing workers' }}"
+      - "Extra vCPUs, roughly: {{ _metal_vcpu }}{{ ' + ' ~ _odf_vcpu ~ ' for ODF' if odf_node_mode == 'machineset' else '' }}.
+         Machines over the quota go to Failed ('You have requested more vCPU capacity...')."
+      - "VM eviction strategy: {{ rac_eviction_strategy }}"
+  vars:
+    _vcpu:
+      m5.metal: 96
+      m5d.metal: 96
+      m5n.metal: 96
+      m5zn.metal: 48
+      c5.metal: 96
+      c5n.metal: 72
+      m6i.metal: 128
+      r5.metal: 96
+      z1d.metal: 48
+      i3.metal: 72
+      m6i.4xlarge: 16
+      m6a.4xlarge: 16
+      m5.4xlarge: 16
+      m6i.2xlarge: 8
+    _metal_vcpu: >-
+      {{ rac_metal_replicas_per_site | int * (_vcpu[rac_metal_instance_type_site_a] | default(96)
+         + _vcpu[rac_metal_instance_type_site_b] | default(96)) }}
+    _odf_vcpu: "{{ 3 * _vcpu[odf_instance_type] | default(16) }}"

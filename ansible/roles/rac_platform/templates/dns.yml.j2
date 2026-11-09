@@ -1,0 +1,109 @@
+{#- In-cluster DNS for the RAC zone: SCAN must resolve to 3 addresses from DNS. The
+    VMs reach it on their pod-network NIC at a fixed ClusterIP; everything else is
+    forwarded to the cluster DNS. The reverse zones are required: the Grid installer
+    resolves each node IP back to its name and aborts with INS-40954 otherwise. -#}
+{%- set serial = '2026110901' -%}
+{%- set soa = '@   IN SOA ns1.' ~ rac_domain ~ '. admin.' ~ rac_domain ~ '. ' ~ serial ~ ' 3600 600 604800 300' -%}
+{%- set pub = rac_public_subnet.split('.') -%}
+{%- set priv = rac_private_subnet.split('.') -%}
+{%- set pub_rev = pub[2] ~ '.' ~ pub[1] ~ '.' ~ pub[0] ~ '.in-addr.arpa' -%}
+{%- set priv_rev = priv[2] ~ '.' ~ priv[1] ~ '.' ~ priv[0] ~ '.in-addr.arpa' -%}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rac-dns
+  namespace: {{ rac_namespace }}
+data:
+  Corefile: |
+    {{ rac_domain }}:5353 {
+        file /etc/coredns/{{ rac_domain }}.zone
+        log
+        errors
+    }
+    {{ pub_rev }}:5353 {
+        file /etc/coredns/{{ pub_rev }}.zone
+        errors
+    }
+    {{ priv_rev }}:5353 {
+        file /etc/coredns/{{ priv_rev }}.zone
+        errors
+    }
+    .:5353 {
+        forward . {{ cluster_dns_ip }}
+        cache 30
+        errors
+    }
+  {{ rac_domain }}.zone: |
+    $TTL 300
+    {{ soa }}
+        IN NS  ns1.{{ rac_domain }}.
+    ns1             IN A {{ rac_dns_cluster_ip }}
+{% for name, n in rac_node_defs.items() %}
+    {{ '%-15s' | format(name) }} IN A {{ n.public_ip }}
+    {{ '%-15s' | format(name ~ '-vip') }} IN A {{ n.vip }}
+    {{ '%-15s' | format(name ~ '-priv') }} IN A {{ n.private_ip }}
+{% endfor %}
+{% for ip in rac_scan_ips %}
+    {{ '%-15s' | format(rac_scan_name) }} IN A {{ ip }}
+{% endfor %}
+  {{ pub_rev }}.zone: |
+    $TTL 300
+    {{ soa }}
+        IN NS  ns1.{{ rac_domain }}.
+{% for name, n in rac_node_defs.items() %}
+    {{ n.public_ip.split('.')[3] }}  IN PTR {{ name }}.{{ rac_domain }}.
+    {{ n.vip.split('.')[3] }}  IN PTR {{ name }}-vip.{{ rac_domain }}.
+{% endfor %}
+{% for ip in rac_scan_ips %}
+    {{ ip.split('.')[3] }}  IN PTR {{ rac_scan_name }}.{{ rac_domain }}.
+{% endfor %}
+  {{ priv_rev }}.zone: |
+    $TTL 300
+    {{ soa }}
+        IN NS  ns1.{{ rac_domain }}.
+{% for name, n in rac_node_defs.items() %}
+    {{ n.private_ip.split('.')[3] }}  IN PTR {{ name }}-priv.{{ rac_domain }}.
+{% endfor %}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rac-dns
+  namespace: {{ rac_namespace }}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: rac-dns}
+  template:
+    metadata:
+      labels: {app: rac-dns}
+      annotations:
+        # restart the pods when the zone data changes
+        rac-dns/config-hash: "{{ (rac_node_defs | to_json ~ rac_scan_ips | to_json ~ cluster_dns_ip) | hash('sha1') }}"
+    spec:
+      containers:
+        - name: coredns
+          image: {{ coredns_image }}
+          command: ["coredns", "-conf", "/etc/coredns/Corefile"]
+          ports:
+            - {name: dns, containerPort: 5353, protocol: UDP}
+            - {name: dns-tcp, containerPort: 5353, protocol: TCP}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/coredns, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: rac-dns}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rac-dns
+  namespace: {{ rac_namespace }}
+spec:
+  clusterIP: {{ rac_dns_cluster_ip }}
+  selector: {app: rac-dns}
+  ports:
+    - {name: dns, port: 53, targetPort: 5353, protocol: UDP}
+    - {name: dns-tcp, port: 53, targetPort: 5353, protocol: TCP}

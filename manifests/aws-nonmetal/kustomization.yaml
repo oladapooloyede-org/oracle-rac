@@ -1,0 +1,20 @@
+# AWS non-metal (lab) path: same networks/DNS/VMs as manifests/aws, shrunk to fit
+# regular EC2 workers (e.g. m5a.4xlarge: 16 vCPU / 64 GiB, shared with ODF).
+#   oc apply -k manifests/aws-nonmetal
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../aws
+patches:
+  - target:
+      kind: VirtualMachine
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/domain/cpu/cores
+        value: 4
+      - op: replace
+        path: /spec/template/spec/domain/resources/requests/memory
+        value: 16Gi
+      - op: replace
+        path: /spec/template/spec/domain/resources/limits/memory
+        value: 16Gi

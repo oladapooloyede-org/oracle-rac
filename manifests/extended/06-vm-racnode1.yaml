@@ -1,0 +1,284 @@
+# Oracle Extended RAC node VM (site A). 07-vm-racnode2.yaml is generated from this file by
+# render-node2.sh - edit this one, then re-render (SITE_B_ZONE=... ./render-node2.sh extended).
+# Differences from the AWS VM: oracle-xrac namespace, pinned to one site (zone),
+# live migration only within that site, 9 site-specific ASM disks, and its own
+# MAC range (02:01:...) so it can run alongside the single-site VMs (KubeMacPool
+# requires cluster-wide unique MACs).
+# Differences from the on-prem VM: a pod-network NIC (eth0) for egress/DNS,
+# RAC public/private on OVN layer-2 overlays (eth1/eth2), explicit storage
+# class, and no dedicated CPUs (would need CPU Manager on the metal pool).
+# cloud-init user data for this node. Kept in a Secret because it holds the RHEL
+# activation key, and because inline userData is limited to 2048 bytes.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: racnode1-cloudinit
+  namespace: oracle-xrac
+type: Opaque
+stringData:
+  userdata: |
+    #cloud-config
+    hostname: racnode1
+    fqdn: racnode1.rac.example.com
+    prefer_fqdn_over_hostname: false
+    # RHEL repositories need a subscription. Create an activation key at
+    # console.redhat.com > Inventory > System Configuration > Activation Keys
+    # (the page also shows your organization ID).
+    rh_subscription:
+      activation-key: REPLACE_WITH_ACTIVATION_KEY
+      org: "REPLACE_WITH_ORG_ID"
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA...REPLACE_WITH_YOUR_KEY
+    packages:
+      - chrony
+      - qemu-guest-agent
+      - bind-utils
+      - xfsprogs
+      - ksh
+      - unzip
+    write_files:
+      - path: /etc/udev/rules.d/99-oracle-asm.rules
+        permissions: "0644"
+        content: |
+          # /dev/asm/ASM_<NAME> for every virtio disk whose serial starts with ASM_
+          KERNEL=="vd*[!0-9]", SUBSYSTEM=="block", ENV{ID_SERIAL}=="ASM_*", SYMLINK+="asm/%E{ID_SERIAL}", OWNER="grid", GROUP="asmadmin", MODE="0660"
+    runcmd:
+      # Oracle's preinstall RPM (users, groups, sysctl, limits) is not in RHEL repos;
+      # Oracle publishes the EL8 build, which pulls its dependencies from RHEL BaseOS/AppStream
+      - [dnf, install, -y, "https://yum.oracle.com/repo/OracleLinux/OL8/appstream/x86_64/getPackage/oracle-database-preinstall-19c-1.0-4.el8.x86_64.rpm"]
+      - [systemctl, enable, --now, chronyd, qemu-guest-agent]
+      # Resolve through the Extended RAC DNS service (extended/03-rac-dns.yaml) instead of the DHCP-provided cluster DNS
+      - [sh, -c, "C=$(nmcli -g GENERAL.CONNECTION dev show eth0) && nmcli con mod \"$C\" ipv4.ignore-auto-dns yes ipv4.dns 172.30.100.54 ipv4.dns-search rac.example.com && nmcli con up \"$C\""]
+      # /u01 on the node-local disk
+      - [sh, -c, "mkfs.xfs -L u01 /dev/disk/by-id/virtio-LOCAL_U01 && mkdir -p /u01 && echo 'LABEL=u01 /u01 xfs defaults 0 0' >> /etc/fstab && mount /u01"]
+      # RAC networks are isolated overlays; keep Clusterware ports simple
+      - [sh, -c, "systemctl disable --now firewalld 2>/dev/null || true"]
+      - [sh, -c, "systemctl disable --now avahi-daemon.socket avahi-daemon 2>/dev/null || true"]
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: racnode1
+  namespace: oracle-xrac
+  labels:
+    app: oracle-xrac
+spec:
+  runStrategy: Always
+  dataVolumeTemplates:
+    - metadata:
+        name: racnode1-root
+      spec:
+        # RHEL 8 boot source that OpenShift Virtualization imports and keeps updated
+        # (oc get datasource rhel8 -n openshift-virtualization-os-images). RHEL 8 is
+        # the safest choice for Oracle 19c; RHEL 9 needs a recent 19c Release Update.
+        sourceRef:
+          kind: DataSource
+          name: rhel8
+          namespace: openshift-virtualization-os-images
+        storage:
+          resources:
+            requests:
+              storage: 60Gi
+          storageClassName: ocs-storagecluster-ceph-rbd-virtualization
+    # Node-local disk for /u01 (Grid + DB homes). NOT shared.
+    - metadata:
+        name: racnode1-u01
+      spec:
+        source:
+          blank: {}
+        storage:
+          resources:
+            requests:
+              storage: 150Gi
+          storageClassName: ocs-storagecluster-ceph-rbd-virtualization
+
+  template:
+    metadata:
+      labels:
+        app: oracle-xrac
+        rac-node: racnode1
+    spec:
+      hostname: racnode1
+      # LiveMigrate keeps the RAC instance up during node drains/upgrades.
+      # Needs RWX on every disk (done) and a spare eligible worker (see anti-affinity).
+      evictionStrategy: LiveMigrate
+      terminationGracePeriodSeconds: 300
+
+      # Pin RAC VMs to the labelled workers (this is what scopes Oracle licensing).
+      # No taint/toleration: a NoSchedule taint also blocks virt-handler and the
+      # storage CSI node plugins, leaving the node unable to run VMs.
+      nodeSelector:
+        oracle-rac: "true"
+      # Never place two RAC nodes on the same worker: a host failure would take
+      # out the whole cluster.
+      affinity:
+        # Pin this RAC node to its site. Live migration and restarts stay inside
+        # the site, so each site needs 2 eligible workers to keep LiveMigrate working.
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values:
+                      - us-east-2a   # rac-site-zone (site A)
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: oracle-xrac
+              topologyKey: kubernetes.io/hostname
+
+      domain:
+        cpu:
+          sockets: 1
+          cores: 8
+          threads: 1
+          # For production, enable CPU Manager on the metal nodes and uncomment:
+          # dedicatedCpuPlacement: true
+          # isolateEmulatorThread: true
+        # memory:
+        #   hugepages:
+        #     pageSize: 1Gi        # only if 1Gi hugepages are pre-allocated on workers
+        resources:
+          requests:
+            memory: 32Gi
+          limits:
+            memory: 32Gi
+        ioThreadsPolicy: auto
+        devices:
+          blockMultiQueue: true
+          networkInterfaceMultiqueue: true
+          disks:
+            - name: rootdisk
+              bootOrder: 1
+              disk: {bus: virtio}
+            - name: u01
+              serial: LOCAL_U01
+              disk: {bus: virtio}
+            - name: cloudinit
+              disk: {bus: virtio}
+
+            # ---- Shared ASM disks (each lives at one site) ----
+            # shareable + cache: none lets both VMs open the same block device.
+            # serial -> /dev/disk/by-id/virtio-<serial> -> udev -> /dev/asm/<serial>
+            - name: asm-ocr-a
+              shareable: true
+              cache: none
+              serial: ASM_OCR_A
+              disk: {bus: virtio}
+            - name: asm-ocr-b
+              shareable: true
+              cache: none
+              serial: ASM_OCR_B
+              disk: {bus: virtio}
+            - name: asm-ocr-q
+              shareable: true
+              cache: none
+              serial: ASM_OCR_Q
+              disk: {bus: virtio}
+            - name: asm-data-a1
+              shareable: true
+              cache: none
+              serial: ASM_DATA_A1
+              dedicatedIOThread: true
+              disk: {bus: virtio}
+            - name: asm-data-a2
+              shareable: true
+              cache: none
+              serial: ASM_DATA_A2
+              dedicatedIOThread: true
+              disk: {bus: virtio}
+            - name: asm-data-b1
+              shareable: true
+              cache: none
+              serial: ASM_DATA_B1
+              dedicatedIOThread: true
+              disk: {bus: virtio}
+            - name: asm-data-b2
+              shareable: true
+              cache: none
+              serial: ASM_DATA_B2
+              dedicatedIOThread: true
+              disk: {bus: virtio}
+            - name: asm-reco-a1
+              shareable: true
+              cache: none
+              serial: ASM_RECO_A1
+              disk: {bus: virtio}
+            - name: asm-reco-b1
+              shareable: true
+              cache: none
+              serial: ASM_RECO_B1
+              disk: {bus: virtio}
+          interfaces:
+            # Fixed MACs so cloud-init can match interfaces deterministically.
+            - name: default
+              masquerade: {}
+              macAddress: "02:01:0a:00:02:0b"
+            - name: public
+              bridge: {}
+              macAddress: "02:01:0a:0a:0a:0b"
+            - name: private
+              bridge: {}
+              macAddress: "02:01:c0:a8:64:0b"
+
+      networks:
+        - name: default
+          pod: {}
+        - name: public
+          multus:
+            networkName: rac-public
+        - name: private
+          multus:
+            networkName: rac-private
+
+      volumes:
+        - name: rootdisk
+          dataVolume:
+            name: racnode1-root
+        - name: u01
+          dataVolume:
+            name: racnode1-u01
+        - name: asm-ocr-a
+          persistentVolumeClaim: {claimName: asm-ocr-a}
+        - name: asm-ocr-b
+          persistentVolumeClaim: {claimName: asm-ocr-b}
+        - name: asm-ocr-q
+          persistentVolumeClaim: {claimName: asm-ocr-q}
+        - name: asm-data-a1
+          persistentVolumeClaim: {claimName: asm-data-a1}
+        - name: asm-data-a2
+          persistentVolumeClaim: {claimName: asm-data-a2}
+        - name: asm-data-b1
+          persistentVolumeClaim: {claimName: asm-data-b1}
+        - name: asm-data-b2
+          persistentVolumeClaim: {claimName: asm-data-b2}
+        - name: asm-reco-a1
+          persistentVolumeClaim: {claimName: asm-reco-a1}
+        - name: asm-reco-b1
+          persistentVolumeClaim: {claimName: asm-reco-b1}
+        - name: cloudinit
+          cloudInitNoCloud:
+            networkData: |
+              version: 2
+              ethernets:
+                pod0:
+                  match:
+                    macaddress: "02:01:0a:00:02:0b"
+                  set-name: eth0
+                  dhcp4: true
+                pub0:
+                  match:
+                    macaddress: "02:01:0a:0a:0a:0b"
+                  set-name: eth1
+                  mtu: 8900
+                  addresses: [10.10.10.11/24]
+                priv0:
+                  match:
+                    macaddress: "02:01:c0:a8:64:0b"
+                  set-name: eth2
+                  mtu: 8900
+                  addresses: [192.168.100.11/24]
+            secretRef:              # cloud-init user data from the Secret above
+              name: racnode1-cloudinit

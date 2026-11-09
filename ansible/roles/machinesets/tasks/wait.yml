@@ -1,0 +1,54 @@
+---
+# Wait until the machines of this playbook's MachineSets for `wait_purpose` (rac-metal
+# or odf) are Running and their nodes Ready. Fails fast on a Failed machine, which on
+# AWS is almost always the EC2 vCPU quota.
+
+- name: "Work out which MachineSets to wait for ({{ wait_purpose }})"
+  ansible.builtin.set_fact:
+    _wait_ms: "{{ _sets | map(attribute='zone') | map('regex_replace', '^', infra_id ~ '-' ~ wait_purpose ~ '-') | list }}"
+    _wait_count: "{{ _sets | map(attribute='replicas') | map('int') | sum }}"
+  vars:
+    _sets: "{{ rac_machinesets | selectattr('purpose', 'equalto', wait_purpose) | list }}"
+
+- name: "Wait for the {{ wait_purpose }} machines (metal: 10-20 minutes)"
+  kubernetes.core.k8s_info:
+    api_version: machine.openshift.io/v1beta1
+    kind: Machine
+    namespace: openshift-machine-api
+    label_selectors:
+      - "machine.openshift.io/cluster-api-machineset in ({{ _wait_ms | join(',') }})"
+  register: _machines
+  until: >-
+    (_machines.resources | selectattr('status.phase', 'defined') | selectattr('status.phase', 'equalto', 'Failed') | list | length > 0)
+    or (_machines.resources | selectattr('status.phase', 'defined') | selectattr('status.phase', 'equalto', 'Running') | list | length >= _wait_count | int)
+  retries: 180
+  delay: 20
+
+- name: Fail on machines that couldn't be created
+  ansible.builtin.assert:
+    that: _failed | length == 0
+    fail_msg: >-
+      {{ _failed | map(attribute='metadata.name') | join(', ') }} Failed:
+      {{ _failed | map(attribute='status.errorMessage') | map('default', 'no message') | unique | join('; ') }}.
+      If this is the vCPU limit: free capacity or request more (AWS Service Quotas, "Running On-Demand
+      Standard (A, C, D, H, I, M, R, T, Z) instances"), or use a smaller metal type (m5zn.metal). Then
+      `oc delete machine <name> -n openshift-machine-api` so the MachineSet recreates it, and re-run.
+    quiet: true
+  vars:
+    _failed: >-
+      {{ _machines.resources | selectattr('status.phase', 'defined')
+         | selectattr('status.phase', 'equalto', 'Failed') | list }}
+
+# Nodes don't carry the MachineSet label; the Machines point at them (status.nodeRef).
+- name: "Wait for the {{ wait_purpose }} nodes to be Ready"
+  kubernetes.core.k8s_info:
+    kind: Node
+  register: _nodes
+  vars:
+    _node_names: "{{ _machines.resources | map(attribute='status.nodeRef.name', default='') | select | list }}"
+  until: >-
+    _nodes.resources | selectattr('metadata.name', 'in', _node_names) | map(attribute='status.conditions')
+    | map('selectattr', 'type', 'equalto', 'Ready') | map('selectattr', 'status', 'equalto', 'True')
+    | map('list') | reject('equalto', []) | list | length >= _wait_count | int
+  retries: 90
+  delay: 20

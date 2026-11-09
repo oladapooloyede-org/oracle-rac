@@ -1,0 +1,18 @@
+---
+# cp inventory/group_vars/all/vault.yml.example inventory/group_vars/all/vault.yml
+# edit, then: ansible-vault encrypt inventory/group_vars/all/vault.yml
+# and run the playbooks with --ask-vault-pass (or --vault-password-file).
+
+# Red Hat subscription for the RHEL 8 guests: console.redhat.com > Inventory >
+# System Configuration > Activation Keys (the page also shows the organization ID).
+vault_rhsm_activation_key: ""
+vault_rhsm_org_id: ""
+
+# OS passwords for the grid and oracle users in the VMs.
+vault_grid_os_password: ""
+vault_oracle_os_password: ""
+
+# Oracle passwords: 8-30 characters with an upper-case letter, a lower-case letter and
+# a digit; letters, digits, _ and # only (they pass through response files and shells).
+vault_asm_password: ""      # SYSASM / ASMSNMP
+vault_db_password: ""       # SYS / SYSTEM / PDBADMIN

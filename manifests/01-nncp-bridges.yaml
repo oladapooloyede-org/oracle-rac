@@ -1,0 +1,52 @@
+# Requires the Kubernetes NMState Operator.
+# Creates two Linux bridges on every node labelled oracle-rac=true:
+#   br-rac-pub  -> RAC public network (node IPs, VIPs, SCAN)
+#   br-rac-priv -> RAC private interconnect (jumbo frames, multicast allowed)
+# Replace ens2f0 / ens2f1 with the dedicated NICs on your workers.
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+metadata:
+  name: oracle-rac-bridges
+spec:
+  nodeSelector:
+    oracle-rac: "true"
+  desiredState:
+    interfaces:
+      - name: ens2f0
+        type: ethernet
+        state: up
+      - name: br-rac-pub
+        type: linux-bridge
+        state: up
+        ipv4:
+          enabled: false
+        ipv6:
+          enabled: false
+        bridge:
+          options:
+            stp:
+              enabled: false
+          port:
+            - name: ens2f0
+
+      - name: ens2f1
+        type: ethernet
+        state: up
+        mtu: 9000
+      - name: br-rac-priv
+        type: linux-bridge
+        state: up
+        mtu: 9000
+        ipv4:
+          enabled: false
+        ipv6:
+          enabled: false
+        bridge:
+          options:
+            stp:
+              enabled: false
+            # Clusterware bootstraps over multicast (230.0.1.0 / 224.0.0.251).
+            # Without an IGMP querier on the segment, snooping can silently drop it.
+            multicast-snooping: false
+          port:
+            - name: ens2f1

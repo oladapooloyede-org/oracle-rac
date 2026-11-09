@@ -1,0 +1,22 @@
+{#- Shared ASM disks: attached to BOTH VMs, each physically at ONE site via its
+    storage class. ASM NORMAL redundancy mirrors SITEA <-> SITEB; +OCR adds a QUORUM
+    failure group at the third site, so losing any one site leaves 2 of 3 votes. -#}
+{% for d in rac_asm_disks %}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ d.name }}
+  namespace: {{ rac_namespace }}
+  labels:
+    app: oracle-xrac
+    asm-diskgroup: {{ d.dg }}
+    asm-failgroup: {{ {'a': 'sitea', 'b': 'siteb', 'q': 'quorum'}[d.site] }}
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Block
+  storageClassName: {{ rac_site_storage_class[d.site] }}
+  resources:
+    requests:
+      storage: {{ d.size }}
+{% endfor %}

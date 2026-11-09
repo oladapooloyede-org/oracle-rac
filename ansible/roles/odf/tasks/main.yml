@@ -1,0 +1,157 @@
+---
+# --- Storage nodes: one per zone (site A, site B, quorum) ---------------------
+- name: Wait for the dedicated ODF nodes
+  ansible.builtin.include_role:
+    name: machinesets
+    tasks_from: wait.yml
+  vars:
+    wait_purpose: odf
+  when: odf_node_mode == 'machineset'
+
+- name: Label one existing worker per zone for ODF
+  when: odf_node_mode == 'existing'
+  block:
+    - name: List nodes
+      kubernetes.core.k8s_info:
+        kind: Node
+      register: _all_nodes
+
+    - name: Pick a worker per zone (skips zones that already have an ODF node)
+      ansible.builtin.set_fact:
+        _odf_pick: >-
+          {{ _odf_pick | default({}) | combine({_zone: item.metadata.name})
+             if _zone in _odf_zones and _zone not in (_odf_pick | default({})) else _odf_pick | default({}) }}
+      vars:
+        _labels: "{{ item.metadata.labels }}"
+        _zone: "{{ _labels['topology.kubernetes.io/zone'] | default('') }}"
+        _odf_zones: "{{ [site_a_zone, site_b_zone, quorum_zone] }}"
+      loop: >-
+        {{ (_all_nodes.resources | selectattr('metadata.labels', 'contains', 'cluster.ocs.openshift.io/openshift-storage') | list)
+           + (_all_nodes.resources | sort(attribute='metadata.name')) }}
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      # Already-labelled nodes come first in the loop, so a zone that has one keeps it.
+      when: >-
+        'cluster.ocs.openshift.io/openshift-storage' in _labels or (
+          'node-role.kubernetes.io/worker' in _labels
+          and 'node-role.kubernetes.io/master' not in _labels
+          and 'node-role.kubernetes.io/control-plane' not in _labels
+          and 'oracle-rac' not in _labels)
+
+    - name: Check every zone has a storage node
+      ansible.builtin.assert:
+        that: "[site_a_zone, site_b_zone, quorum_zone] | difference((_odf_pick | default({})).keys()) | length == 0"
+        fail_msg: >-
+          No usable worker in zone(s)
+          {{ [site_a_zone, site_b_zone, quorum_zone] | difference((_odf_pick | default({})).keys()) | join(', ') }}.
+          Use odf_node_mode: machineset, or add a worker there.
+        quiet: true
+
+    - name: Label the storage nodes
+      kubernetes.core.k8s:
+        state: patched
+        kind: Node
+        name: "{{ item.value }}"
+        definition:
+          metadata:
+            labels:
+              cluster.ocs.openshift.io/openshift-storage: ""
+      loop: "{{ _odf_pick | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}: {{ item.value }}"
+
+# --- StorageCluster ------------------------------------------------------------
+- name: Create the StorageCluster
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', 'storagecluster.yml.j2') | from_yaml }}"
+
+- name: Wait for the StorageCluster to be Ready (10-20 minutes)
+  kubernetes.core.k8s_info:
+    api_version: ocs.openshift.io/v1
+    kind: StorageCluster
+    name: ocs-storagecluster
+    namespace: openshift-storage
+  register: _sc
+  until: (_sc.resources[0].status.phase | default('')) == 'Ready'
+  retries: 120
+  delay: 15
+
+# --- Storage class for VM disks ---------------------------------------------------
+# ODF creates ocs-storagecluster-ceph-rbd-virtualization when the KubeVirt APIs exist.
+# If it doesn't appear, create the same class (RBD tuned for VMs: krbd rxbounce).
+- name: Wait for the ODF VM storage class
+  kubernetes.core.k8s_info:
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+    name: "{{ rac_vm_storage_class }}"
+  register: _virt_sc
+  until: _virt_sc.resources | length > 0
+  retries: 20
+  delay: 15
+  failed_when: false
+
+- name: Create the VM storage class
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ rac_vm_storage_class }}"
+        annotations:
+          description: Provides RWO and RWX Block volumes suitable for Virtual Machine disks
+      provisioner: openshift-storage.rbd.csi.ceph.com
+      parameters:
+        clusterID: openshift-storage
+        pool: ocs-storagecluster-cephblockpool
+        imageFormat: "2"
+        imageFeatures: layering,deep-flatten,exclusive-lock,object-map,fast-diff
+        mapOptions: krbd:rxbounce
+        mounter: rbd
+        csi.storage.k8s.io/fstype: ext4
+        csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+        csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+        csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+        csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+        csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+        csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+      reclaimPolicy: Delete
+      allowVolumeExpansion: true
+      volumeBindingMode: Immediate
+  when: _virt_sc.resources | length == 0
+
+# The boot-source import (next role) puts the golden images on the default virt class.
+# On Ceph RBD, VM root disks are then fast snapshot clones instead of EBS copies.
+- name: Make it the default storage class for VMs
+  kubernetes.core.k8s:
+    state: patched
+    api_version: storage.k8s.io/v1
+    kind: StorageClass
+    name: "{{ rac_vm_storage_class }}"
+    definition:
+      metadata:
+        annotations:
+          storageclass.kubevirt.io/is-default-virt-class: "true"
+
+# --- Console plugin ----------------------------------------------------------------
+- name: Read the console plugins
+  kubernetes.core.k8s_info:
+    api_version: operator.openshift.io/v1
+    kind: Console
+    name: cluster
+  register: _console
+  when: odf_enable_console_plugin | bool
+
+- name: Enable the ODF console plugin
+  kubernetes.core.k8s:
+    state: patched
+    api_version: operator.openshift.io/v1
+    kind: Console
+    name: cluster
+    definition:
+      spec:
+        plugins: "{{ (_console.resources[0].spec.plugins | default([])) + ['odf-console'] }}"
+  when:
+    - odf_enable_console_plugin | bool
+    - "'odf-console' not in (_console.resources[0].spec.plugins | default([]))"

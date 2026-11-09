@@ -1,0 +1,169 @@
+---
+# README 9.8 steps 5-8: DB software, site-mirrored disk groups, RAC database, failover service.
+- name: Read the database state
+  ansible.builtin.shell: |
+    inv={{ ora_inventory }}/ContentsXML/inventory.xml
+    grep -q 'LOC="{{ db_home }}"' $inv 2>/dev/null && echo sw=yes || echo sw=no
+    [ -f {{ db_home }}/.oracle-rac-kit.root ] && echo root=yes || echo root=no
+    for dg in DATA RECO; do
+      {{ grid_home }}/bin/crsctl stat res ora.$dg.dg 2>/dev/null | grep -q "^NAME=ora.$dg.dg" && echo dg_$dg=yes || echo dg_$dg=no
+    done
+    sudo -u oracle env ORACLE_HOME={{ db_home }} {{ db_home }}/bin/srvctl config database -d orcl >/dev/null 2>&1 \
+      && echo db=yes || echo db=no
+  become: true
+  register: _dstate
+  changed_when: false
+
+- name: Record the database state
+  ansible.builtin.set_fact:
+    db_sw_installed: "{{ 'sw=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
+    db_root_done: "{{ 'root=yes' in _dstate.stdout_lines }}"
+    db_dg_data: "{{ 'dg_DATA=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
+    db_dg_reco: "{{ 'dg_RECO=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
+    db_exists: "{{ 'db=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
+
+# --- Software (as oracle; unpacking as grid would leave the home owned by grid) -----
+- name: Unpack the database software into {{ db_home }} (as oracle)
+  ansible.builtin.command: unzip -q {{ ora_stage }}/{{ db_zip_name }} -d {{ db_home }}
+  args:
+    creates: "{{ db_home }}/runInstaller"
+  become: true
+  become_user: oracle
+  async: 1800
+  poll: 15
+  when: inventory_hostname == 'racnode1'
+
+- name: Write the DB response file
+  ansible.builtin.template:
+    src: db_install.rsp.j2
+    dest: /home/oracle/db_install.rsp
+    owner: oracle
+    group: oinstall
+    mode: "0600"
+  become: true
+  when: inventory_hostname == 'racnode1'
+
+# The 19.3 database installer treats its ntpd checks as fatal (INS-13013), and RHEL 8
+# uses chronyd. Clusterware's CTSS runs in observer mode with chrony, as intended.
+- name: Install the database software (runInstaller -silent, 5-15 minutes)
+  ansible.builtin.command: >-
+    {{ db_home }}/runInstaller -silent -responseFile /home/oracle/db_install.rsp
+    {{ '-ignorePrereqFailure' if oracle_db_ignore_prereq_failure | bool else '' }}
+  args:
+    chdir: "{{ db_home }}"
+  environment: "{{ oracle_env | combine({'ORACLE_HOME': db_home}) }}"
+  become: true
+  become_user: oracle
+  register: _runinstaller
+  failed_when: _runinstaller.rc not in [0, 6]
+  changed_when: true
+  async: 3600
+  poll: 30
+  when: inventory_hostname == 'racnode1' and not db_sw_installed
+
+- name: Run the DB root.sh on racnode1
+  ansible.builtin.shell: "{{ db_home }}/root.sh && touch {{ db_home }}/.oracle-rac-kit.root"
+  become: true
+  async: 1800
+  poll: 15
+  any_errors_fatal: true
+  when: inventory_hostname == 'racnode1' and not db_root_done
+
+- name: Run the DB root.sh on racnode2
+  ansible.builtin.shell: "{{ db_home }}/root.sh && touch {{ db_home }}/.oracle-rac-kit.root"
+  become: true
+  async: 1800
+  poll: 15
+  any_errors_fatal: true
+  when: inventory_hostname == 'racnode2' and not db_root_done
+
+# --- Site-mirrored disk groups ------------------------------------------------------
+# +DATA (SITEA: A1, A2 / SITEB: B1, B2) and +RECO (SITEA: A1 / SITEB: B1), NORMAL
+# redundancy, preferred reads (racnode1 -> SITEA, racnode2 -> SITEB), 24h repair time.
+- name: Stop if only one of +DATA / +RECO exists (a half-finished earlier run)
+  ansible.builtin.assert:
+    that: db_dg_data == db_dg_reco
+    fail_msg: >-
+      +DATA exists: {{ db_dg_data }}, +RECO exists: {{ db_dg_reco }}. Finish by hand as grid
+      (CREATE DISKGROUP for the missing one, srvctl start diskgroup on racnode2, and the
+      asm_preferred_read_failure_groups settings from create-diskgroups-extended.sh), then re-run.
+    quiet: true
+  when: inventory_hostname == 'racnode1'
+
+- name: Install create-diskgroups-extended.sh and create-db.sh
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/sbin/oracle-rac-{{ item }}
+    mode: "0755"
+  loop: [create-diskgroups-extended.sh, create-db.sh]
+  become: true
+  when: inventory_hostname == 'racnode1'
+
+- name: Create +DATA and +RECO mirrored across the sites
+  ansible.builtin.command: /usr/local/sbin/oracle-rac-create-diskgroups-extended.sh
+  become: true
+  register: _dg
+  changed_when: true
+  when: inventory_hostname == 'racnode1' and not db_dg_data
+
+- name: Show the disk layout
+  ansible.builtin.debug:
+    msg: "{{ _dg.stdout_lines | select('search', 'SITE|QUORUM|Done') | list }}"
+  when: _dg is not skipped and _dg.stdout_lines is defined
+
+# --- Database ------------------------------------------------------------------------
+- name: Create the RAC database orcl / pdb1 (DBCA, 20-40 minutes)
+  ansible.builtin.shell: >-
+    /usr/local/sbin/oracle-rac-create-db.sh > /var/log/oracle-rac-create-db.log 2>&1
+  environment:
+    SYS_PW: "{{ oracle_db_password }}"
+    TOTAL_MEM_MB: "{{ oracle_db_total_memory_mb }}"
+    CREATE_DISKGROUPS: "no"
+    RECO_SIZE_MB: "{{ oracle_reco_size_mb }}"
+  become: true
+  register: _dbca
+  failed_when: false
+  changed_when: true
+  async: 7200
+  poll: 60
+  no_log: true          # the environment holds the SYS password
+  when:
+    - inventory_hostname == 'racnode1'
+    - oracle_create_database | bool
+    - not db_exists
+
+- name: Read the DBCA log
+  ansible.builtin.command: tail -40 /var/log/oracle-rac-create-db.log
+  become: true
+  register: _dbca_log
+  changed_when: false
+  when: _dbca is not skipped and _dbca.rc | default(0) != 0
+
+- name: Fail if DBCA failed
+  ansible.builtin.fail:
+    msg: "{{ ['create-db.sh exited ' ~ _dbca.rc ~ '. Full log: /var/log/oracle-rac-create-db.log on racnode1'] + _dbca_log.stdout_lines }}"
+  when: _dbca is not skipped and _dbca.rc | default(0) != 0
+
+# --- Application service with failover ---------------------------------------------
+# The default pdb1 service has no failover: sessions on a lost instance just get an
+# error. "app" runs on both instances with TAF, so OCI clients (SQL*Plus, ...) reconnect
+# to the surviving instance by themselves (README 9.8 step 8).
+- name: Create the app service (TAF, both instances)
+  ansible.builtin.shell: |
+    set -e
+    export ORACLE_HOME={{ db_home }}
+    if $ORACLE_HOME/bin/srvctl config service -db orcl -service app >/dev/null 2>&1; then
+      echo exists
+    else
+      $ORACLE_HOME/bin/srvctl add service -db orcl -service app -pdb pdb1 -preferred orcl1,orcl2 \
+        -failovertype SELECT -failovermethod BASIC -failoverretry 30 -failoverdelay 5 \
+        -notification TRUE -clbgoal SHORT -rlbgoal SERVICE_TIME
+      echo created
+    fi
+    $ORACLE_HOME/bin/srvctl start service -db orcl -service app 2>/dev/null || true
+    $ORACLE_HOME/bin/srvctl status service -db orcl -service app
+  become: true
+  become_user: oracle
+  register: _svc
+  changed_when: "'created' in _svc.stdout_lines"
+  when: inventory_hostname == 'racnode1' and oracle_create_database | bool

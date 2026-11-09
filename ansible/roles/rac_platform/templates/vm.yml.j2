@@ -1,0 +1,204 @@
+{#- One RAC node: cloud-init Secret + VirtualMachine. Inputs: vm_name, node (an entry
+    of rac_node_defs), vm_zone. cloud-init only runs on first boot: a VM created with a
+    wrong key or subscription must be deleted and recreated. -#}
+{%- set mac_pod = '02:01:0a:00:02:' ~ node.mac_suffix -%}
+{%- set mac_pub = '02:01:0a:0a:0a:' ~ node.mac_suffix -%}
+{%- set mac_priv = '02:01:c0:a8:64:' ~ node.mac_suffix -%}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ vm_name }}-cloudinit
+  namespace: {{ rac_namespace }}
+type: Opaque
+stringData:
+  userdata: |
+    #cloud-config
+    hostname: {{ vm_name }}
+    fqdn: {{ vm_name }}.{{ rac_domain }}
+    prefer_fqdn_over_hostname: false
+    rh_subscription:
+      activation-key: {{ rhsm_activation_key | to_json }}
+      org: {{ rhsm_org_id | string | to_json }}
+    ssh_authorized_keys:
+      - {{ lookup('ansible.builtin.file', rac_ssh_public_key_file | expanduser) | trim }}
+    packages:
+      - chrony
+      - qemu-guest-agent
+      - bind-utils
+      - xfsprogs
+      - ksh
+      - unzip
+      - acl
+      # Ansible (ansible-core 2.17+) needs Python >= 3.8; RHEL 8's platform-python is 3.6
+      - python3.11
+    write_files:
+      - path: /etc/udev/rules.d/99-oracle-asm.rules
+        permissions: "0644"
+        content: |
+          # /dev/asm/ASM_<NAME> for every virtio disk whose serial starts with ASM_
+          KERNEL=="vd*[!0-9]", SUBSYSTEM=="block", ENV{ID_SERIAL}=="ASM_*", SYMLINK+="asm/%E{ID_SERIAL}", OWNER="grid", GROUP="asmadmin", MODE="0660"
+    runcmd:
+      # Oracle's preinstall RPM (users, groups, sysctl, limits) isn't in the RHEL repos;
+      # Oracle's EL8 build pulls its dependencies from RHEL BaseOS/AppStream.
+      - [dnf, install, -y, "https://yum.oracle.com/repo/OracleLinux/OL8/appstream/x86_64/getPackage/oracle-database-preinstall-19c-1.0-4.el8.x86_64.rpm"]
+      - [systemctl, enable, --now, chronyd, qemu-guest-agent]
+      # Resolve through the RAC DNS service instead of the DHCP-provided cluster DNS
+      - [sh, -c, "C=$(nmcli -g GENERAL.CONNECTION dev show eth0) && nmcli con mod \"$C\" ipv4.ignore-auto-dns yes ipv4.dns {{ rac_dns_cluster_ip }} ipv4.dns-search {{ rac_domain }} && nmcli con up \"$C\""]
+      # /u01 on the node-local disk
+      - [sh, -c, "mkfs.xfs -L u01 /dev/disk/by-id/virtio-LOCAL_U01 && mkdir -p /u01 && echo 'LABEL=u01 /u01 xfs defaults 0 0' >> /etc/fstab && mount /u01"]
+      # RAC networks are isolated overlays; keep Clusterware ports simple
+      - [sh, -c, "systemctl disable --now firewalld 2>/dev/null || true"]
+      - [sh, -c, "systemctl disable --now avahi-daemon.socket avahi-daemon 2>/dev/null || true"]
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: {{ vm_name }}
+  namespace: {{ rac_namespace }}
+  labels:
+    app: oracle-xrac
+spec:
+  runStrategy: Always
+  dataVolumeTemplates:
+    - metadata:
+        name: {{ vm_name }}-root
+      spec:
+        sourceRef:
+          kind: DataSource
+          name: {{ rac_boot_datasource }}
+          namespace: openshift-virtualization-os-images
+        storage:
+          resources:
+            requests:
+              storage: {{ rac_vm_root_size }}
+          storageClassName: {{ rac_vm_storage_class }}
+    # Node-local disk for /u01 (Grid + DB homes). NOT shared.
+    - metadata:
+        name: {{ vm_name }}-u01
+      spec:
+        source:
+          blank: {}
+        storage:
+          resources:
+            requests:
+              storage: {{ rac_vm_u01_size }}
+          storageClassName: {{ rac_vm_storage_class }}
+  template:
+    metadata:
+      labels:
+        app: oracle-xrac
+        rac-node: {{ vm_name }}
+    spec:
+      hostname: {{ vm_name }}
+      # LiveMigrate needs a second RAC worker in the same site; with one per site, None.
+      evictionStrategy: {{ rac_eviction_strategy }}
+      terminationGracePeriodSeconds: 300
+      # Only the labelled metal workers (this is what scopes Oracle licensing). No taint:
+      # it would also block virt-handler and the ODF CSI node plugins.
+      nodeSelector:
+        oracle-rac: "true"
+      affinity:
+        # Pinned to its site: restarts and live migration stay in the zone.
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values: [{{ vm_zone }}]
+        # Never two RAC nodes on one worker
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: oracle-xrac
+              topologyKey: kubernetes.io/hostname
+      domain:
+        cpu:
+          sockets: 1
+          cores: {{ rac_vm_cores }}
+          threads: 1
+        resources:
+          requests:
+            memory: {{ rac_vm_memory }}
+          limits:
+            memory: {{ rac_vm_memory }}
+        ioThreadsPolicy: auto
+        devices:
+          blockMultiQueue: true
+          networkInterfaceMultiqueue: true
+          disks:
+            - name: rootdisk
+              bootOrder: 1
+              disk: {bus: virtio}
+            - name: u01
+              serial: LOCAL_U01
+              disk: {bus: virtio}
+            - name: cloudinit
+              disk: {bus: virtio}
+            # Shared ASM disks: shareable + cache none lets both VMs open the same device.
+            # serial -> /dev/disk/by-id/virtio-<serial> -> udev -> /dev/asm/<serial>
+{% for d in rac_asm_disks %}
+            - name: {{ d.name }}
+              shareable: true
+              cache: none
+              serial: {{ d.serial }}
+{% if d.iothread %}
+              dedicatedIOThread: true
+{% endif %}
+              disk: {bus: virtio}
+{% endfor %}
+          interfaces:
+            - name: default
+              masquerade: {}
+              macAddress: "{{ mac_pod }}"
+            - name: public
+              bridge: {}
+              macAddress: "{{ mac_pub }}"
+            - name: private
+              bridge: {}
+              macAddress: "{{ mac_priv }}"
+      networks:
+        - name: default
+          pod: {}
+        - name: public
+          multus:
+            networkName: rac-public
+        - name: private
+          multus:
+            networkName: rac-private
+      volumes:
+        - name: rootdisk
+          dataVolume:
+            name: {{ vm_name }}-root
+        - name: u01
+          dataVolume:
+            name: {{ vm_name }}-u01
+{% for d in rac_asm_disks %}
+        - name: {{ d.name }}
+          persistentVolumeClaim: {claimName: {{ d.name }}}
+{% endfor %}
+        - name: cloudinit
+          cloudInitNoCloud:
+            networkData: |
+              version: 2
+              ethernets:
+                pod0:
+                  match:
+                    macaddress: "{{ mac_pod }}"
+                  set-name: eth0
+                  dhcp4: true
+                pub0:
+                  match:
+                    macaddress: "{{ mac_pub }}"
+                  set-name: eth1
+                  mtu: 8900
+                  addresses: [{{ node.public_ip }}/24]
+                priv0:
+                  match:
+                    macaddress: "{{ mac_priv }}"
+                  set-name: eth2
+                  mtu: 8900
+                  addresses: [{{ node.private_ip }}/24]
+            secretRef:
+              name: {{ vm_name }}-cloudinit

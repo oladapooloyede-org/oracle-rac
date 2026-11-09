@@ -1,0 +1,84 @@
+---
+# Install one operator through OLM and wait for its CSV.
+# Inputs: op_name, op_package, op_namespace, op_channel ('' = catalog default),
+#         op_namespace_labels (optional)
+
+- name: "{{ op_name }} | namespace"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ op_namespace }}"
+        labels: "{{ op_namespace_labels | default({}) }}"
+
+- name: "{{ op_name }} | find the package in the catalog"
+  kubernetes.core.k8s_info:
+    api_version: packages.operators.coreos.com/v1
+    kind: PackageManifest
+    name: "{{ op_package }}"
+    namespace: openshift-marketplace
+  register: _pm
+  until: _pm.resources | length > 0
+  retries: 30
+  delay: 10
+
+- name: "{{ op_name }} | existing OperatorGroups"
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1
+    kind: OperatorGroup
+    namespace: "{{ op_namespace }}"
+  register: _og
+
+# Exactly one OperatorGroup per namespace, or OLM refuses to install anything.
+- name: "{{ op_name }} | OperatorGroup"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1
+      kind: OperatorGroup
+      metadata:
+        name: "{{ op_namespace }}-operatorgroup"
+        namespace: "{{ op_namespace }}"
+      spec:
+        targetNamespaces: ["{{ op_namespace }}"]
+  when: _og.resources | length == 0
+
+- name: "{{ op_name }} | Subscription"
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: operators.coreos.com/v1alpha1
+      kind: Subscription
+      metadata:
+        name: "{{ op_package }}"
+        namespace: "{{ op_namespace }}"
+      spec:
+        name: "{{ op_package }}"
+        channel: "{{ op_channel or _pm.resources[0].status.defaultChannel }}"
+        source: "{{ _pm.resources[0].status.catalogSource }}"
+        sourceNamespace: "{{ _pm.resources[0].status.catalogSourceNamespace }}"
+        installPlanApproval: Automatic
+
+- name: "{{ op_name }} | wait for the install plan"
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: Subscription
+    name: "{{ op_package }}"
+    namespace: "{{ op_namespace }}"
+  register: _sub
+  until: (_sub.resources[0].status.installedCSV | default('')) | length > 0
+  retries: 60
+  delay: 10
+
+- name: "{{ op_name }} | wait for the operator to install"
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    name: "{{ _sub.resources[0].status.installedCSV }}"
+    namespace: "{{ op_namespace }}"
+  register: _csv
+  until: (_csv.resources[0].status.phase | default('')) == 'Succeeded'
+  retries: 90
+  delay: 10

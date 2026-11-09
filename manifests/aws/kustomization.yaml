@@ -1,0 +1,8 @@
+# AWS metal path: oc apply -k manifests/aws   (run ../render-node2.sh aws first)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 02-network-attachments-ovn-l2.yaml
+  - 03-rac-dns.yaml
+  - 06-vm-racnode1.yaml
+  - 07-vm-racnode2.yaml

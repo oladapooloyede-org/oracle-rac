@@ -1,0 +1,14 @@
+---
+# Creates the MachineSets (defined in preflight: rac_machinesets) and returns right away:
+# metal instances take 10-20 minutes, so the operators install meanwhile. The odf and
+# cnv roles wait for the nodes (tasks_from: wait.yml).
+
+- name: Create or update the MachineSets (bare-metal instances start billing now)
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', 'machineset.yml.j2') | from_yaml }}"
+  vars:
+    ms: "{{ item }}"
+  loop: "{{ rac_machinesets }}"
+  loop_control:
+    label: "{{ infra_id }}-{{ item.purpose }}-{{ item.zone }}: {{ item.replicas }} x {{ item.instance_type }}"

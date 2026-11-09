@@ -1,0 +1,49 @@
+---
+# Both operators are installed before any of their custom resources are created, so
+# ODF sees the KubeVirt APIs and creates its VM storage class.
+
+- name: Install OpenShift Data Foundation
+  ansible.builtin.include_tasks: install_operator.yml
+  vars:
+    op_name: ODF
+    op_package: odf-operator
+    op_namespace: openshift-storage
+    op_channel: "{{ odf_channel }}"
+    op_namespace_labels:
+      openshift.io/cluster-monitoring: "true"
+
+- name: Install OpenShift Virtualization
+  ansible.builtin.include_tasks: install_operator.yml
+  vars:
+    op_name: OpenShift Virtualization
+    op_package: kubevirt-hyperconverged
+    op_namespace: openshift-cnv
+    op_channel: "{{ cnv_channel }}"
+
+# odf-operator pulls in ocs, rook, ceph-csi, noobaa... as dependencies; wait for the
+# API the next role uses.
+- name: Wait for the StorageCluster API
+  kubernetes.core.k8s_info:
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: storageclusters.ocs.openshift.io
+  register: _crd
+  until: >-
+    _crd.resources | length > 0 and
+    (_crd.resources[0].status.conditions | default([]) | selectattr('type', 'equalto', 'Established')
+     | selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: 60
+  delay: 10
+
+- name: Wait for all ODF component operators
+  kubernetes.core.k8s_info:
+    api_version: operators.coreos.com/v1alpha1
+    kind: ClusterServiceVersion
+    namespace: openshift-storage
+  register: _odf_csvs
+  until: >-
+    _odf_csvs.resources | selectattr('metadata.name', 'match', '^ocs-operator') | list | length > 0 and
+    _odf_csvs.resources | rejectattr('status.phase', 'defined') | list | length == 0 and
+    _odf_csvs.resources | rejectattr('status.phase', 'equalto', 'Succeeded') | list | length == 0
+  retries: 90
+  delay: 10

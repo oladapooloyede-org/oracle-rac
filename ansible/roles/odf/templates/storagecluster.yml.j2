@@ -1,0 +1,25 @@
+apiVersion: ocs.openshift.io/v1
+kind: StorageCluster
+metadata:
+  name: ocs-storagecluster
+  namespace: openshift-storage
+spec:
+  # Toolbox: the ceph_site_pools role reads the CRUSH tree with it
+  enableCephTools: true
+  resourceProfile: balanced
+  storageDeviceSets:
+    # One OSD per zone on EBS. ODF spreads the 3 replicas across the 3 labelled zones,
+    # which gives the per-zone CRUSH buckets the site pools are pinned to.
+    - name: ocs-deviceset-{{ odf_osd_storage_class }}
+      count: 1
+      replica: 3
+      portable: true
+      deviceClass: ssd
+      dataPVCTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          volumeMode: Block
+          storageClassName: {{ odf_osd_storage_class }}
+          resources:
+            requests:
+              storage: {{ odf_osd_size }}

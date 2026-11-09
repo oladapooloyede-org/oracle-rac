@@ -1,0 +1,67 @@
+---
+# Created after ODF, so the boot-source import lands on the Ceph RBD VM class.
+- name: Create the HyperConverged instance
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: hco.kubevirt.io/v1beta1
+      kind: HyperConverged
+      metadata:
+        name: kubevirt-hyperconverged
+        namespace: openshift-cnv
+      spec:
+        # Imports the RHEL 8 golden image the RAC VMs clone from (and keeps it updated)
+        enableCommonBootImageImport: true
+
+- name: Wait for OpenShift Virtualization to be Available (5-10 minutes)
+  kubernetes.core.k8s_info:
+    api_version: hco.kubevirt.io/v1beta1
+    kind: HyperConverged
+    name: kubevirt-hyperconverged
+    namespace: openshift-cnv
+  register: _hco
+  until: >-
+    _hco.resources | length > 0 and
+    (_hco.resources[0].status.conditions | default([]) | selectattr('type', 'equalto', 'Available')
+     | selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: 90
+  delay: 10
+
+- name: Wait for the {{ rac_boot_datasource }} boot source (import takes 5-15 minutes)
+  kubernetes.core.k8s_info:
+    api_version: cdi.kubevirt.io/v1beta1
+    kind: DataSource
+    name: "{{ rac_boot_datasource }}"
+    namespace: openshift-virtualization-os-images
+  register: _ds
+  until: >-
+    _ds.resources | length > 0 and
+    (_ds.resources[0].status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+     | selectattr('status', 'equalto', 'True') | list | length > 0)
+  retries: 120
+  delay: 15
+
+# --- RAC workers ------------------------------------------------------------------
+- name: Wait for the bare-metal RAC nodes
+  ansible.builtin.include_role:
+    name: machinesets
+    tasks_from: wait.yml
+  vars:
+    wait_purpose: rac-metal
+
+# virt-handler must run on the node (so: no taint) and find /dev/kvm (so: metal).
+- name: Wait until each site's RAC nodes can run VMs (KVM available)
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - oracle-rac=true
+      - kubevirt.io/schedulable=true
+      - topology.kubernetes.io/zone={{ item }}
+  register: _kvm_nodes
+  until: >-
+    _kvm_nodes.resources | map(attribute='status.allocatable') | map('dict2items') | flatten
+    | selectattr('key', 'equalto', 'devices.kubevirt.io/kvm') | rejectattr('value', 'equalto', '0')
+    | list | length >= rac_metal_replicas_per_site | int
+  retries: 60
+  delay: 15
+  loop: ["{{ site_a_zone }}", "{{ site_b_zone }}"]

@@ -1,0 +1,66 @@
+---
+# README 9.8 step 9: prove the Extended RAC works.
+- name: Validate the cluster and database
+  when: inventory_hostname == 'racnode1'
+  block:
+    - name: Collect status
+      ansible.builtin.shell: |
+        export ORACLE_HOME={{ grid_home }}
+        export ORACLE_SID=$(pgrep -a -f 'asm_pmon_\+ASM' | sed -E 's/.*asm_pmon_//' | head -1)
+        echo "== voting files"
+        $ORACLE_HOME/bin/crsctl query css votedisk | grep ONLINE
+        echo "== ASM disks"
+        $ORACLE_HOME/bin/sqlplus -S -L / as sysasm <<'SQL'
+        set heading off feedback off pagesize 0 linesize 200
+        select 'disk '||g.name||' '||d.failgroup||' '||d.failgroup_type||' '||d.path||' '||d.mode_status||' preferred='||d.preferred_read
+          from v$asm_disk d join v$asm_diskgroup g on d.group_number = g.group_number order by 1;
+        select 'prefread '||inst_id||' '||value from gv$parameter where name = 'asm_preferred_read_failure_groups' order by 1;
+        SQL
+      environment: "{{ oracle_env }}"
+      become: true
+      become_user: grid
+      register: _asm
+      changed_when: false
+
+    - name: Database status
+      ansible.builtin.shell: |
+        export ORACLE_HOME={{ db_home }}
+        export ORACLE_SID=$(pgrep -a -f 'ora_pmon_orcl' | sed -E 's/.*ora_pmon_//' | head -1)
+        $ORACLE_HOME/bin/srvctl status database -d orcl -v
+        $ORACLE_HOME/bin/srvctl status service -db orcl -service app
+        $ORACLE_HOME/bin/sqlplus -S -L / as sysdba <<'SQL'
+        set heading off feedback off pagesize 0
+        select 'open_instances '||count(*) from gv$instance where status = 'OPEN';
+        select 'instance '||instance_name||' '||host_name from gv$instance order by inst_id;
+        SQL
+      environment: "{{ oracle_env }}"
+      become: true
+      become_user: oracle
+      register: _db
+      changed_when: false
+      when: oracle_create_database | bool
+
+    - name: Check the results
+      ansible.builtin.assert:
+        that:
+          - _asm.stdout_lines | select('search', 'ONLINE') | select('search', 'ASM_OCR_') | list | length == 3
+          - _asm.stdout_lines | select('match', 'disk OCR QUORUM QUORUM') | list | length == 1
+          - _asm.stdout_lines | select('match', 'disk (DATA|RECO) SITE[AB] ') | list | length == 6
+          - _asm.stdout_lines | select('match', 'prefread ') | select('search', 'SITE[AB]') | list | length == 2
+          - not (oracle_create_database | bool) or (_db.stdout is search('open_instances 2'))
+          - not (oracle_create_database | bool) or (_app_line is search('orcl1') and _app_line is search('orcl2'))
+        fail_msg: "{{ _asm.stdout_lines + (_db.stdout_lines | default([])) }}"
+        quiet: true
+      vars:
+        # srvctl lists the instances in no fixed order
+        _app_line: "{{ _db.stdout_lines | default([]) | select('match', 'Service app is running on instance') | first | default('') }}"
+
+    - name: Extended RAC is up
+      ansible.builtin.debug:
+        msg: "{{ _asm.stdout_lines + (_db.stdout_lines | default([])) + [
+          '',
+          'Log in:    virtctl ssh --local-ssh -n ' ~ rac_namespace ~ ' cloud-user@vm/racnode1',
+          'Database:  sudo -iu oracle, then: sqlplus system/<pw>@//' ~ rac_scan_name ~ '.' ~ rac_domain ~ ':1521/app',
+          '           (app = failover service; srvctl/sqlplus are command not found as cloud-user)',
+          'ASM:       sudo -iu grid, then: sqlplus / as sysasm   (ORACLE_SID is set by the profile)',
+          'Site failure tests: README 9.9' ] }}"

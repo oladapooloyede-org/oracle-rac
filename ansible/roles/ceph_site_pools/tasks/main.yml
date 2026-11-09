@@ -1,0 +1,99 @@
+---
+- name: Define the site pools
+  ansible.builtin.set_fact:
+    site_pools:
+      - {name: "{{ rac_site_storage_class.a }}", zone: "{{ site_a_zone }}"}
+      - {name: "{{ rac_site_storage_class.b }}", zone: "{{ site_b_zone }}"}
+      - {name: "{{ rac_site_storage_class.q }}", zone: "{{ quorum_zone }}"}
+
+- name: Wait for the Ceph toolbox
+  kubernetes.core.k8s_info:
+    kind: Pod
+    namespace: openshift-storage
+    label_selectors: [app=rook-ceph-tools]
+    field_selectors: [status.phase=Running]
+  register: _tools
+  until: _tools.resources | length > 0
+  retries: 40
+  delay: 15
+
+- name: Read the CRUSH tree
+  kubernetes.core.k8s_exec:
+    namespace: openshift-storage
+    pod: "{{ _tools.resources[0].metadata.name }}"
+    command: ceph osd tree -f json
+  register: _tree
+  changed_when: false
+
+- name: Map each zone to its OSDs
+  ansible.builtin.set_fact:
+    zone_osds: >-
+      {{ zone_osds | default({}) | combine({item: _osds}) }}
+  vars:
+    _nodes: "{{ (_tree.stdout | from_json).nodes }}"
+    _zone: "{{ _nodes | selectattr('type', 'equalto', 'zone') | selectattr('name', 'equalto', item) | list }}"
+    _hosts: "{{ _nodes | selectattr('id', 'in', (_zone | first).children | default([])) | list if _zone else [] }}"
+    _osds: "{{ _hosts | map(attribute='children', default=[]) | flatten | list }}"
+  loop: "{{ site_pools | map(attribute='zone') | list }}"
+
+- name: Check every site zone has its own OSD
+  ansible.builtin.assert:
+    that: zone_osds[item.zone] | length > 0
+    fail_msg: >-
+      No CRUSH zone bucket with OSDs named {{ item.zone }} (for {{ item.name }}).
+      Zones in the tree: {{ (_tree.stdout | from_json).nodes | selectattr('type', 'equalto', 'zone')
+      | map(attribute='name') | join(', ') }}. The ODF nodes must span all three zones.
+    quiet: true
+  loop: "{{ site_pools }}"
+  loop_control:
+    label: "{{ item.name }} -> {{ item.zone }}: osd {{ zone_osds[item.zone] | default([]) | join(',') }}"
+
+# Ceph refuses size-1 pools unless this is set (the pool would sit in Failure).
+- name: Allow size-1 pools
+  kubernetes.core.k8s_exec:
+    namespace: openshift-storage
+    pod: "{{ _tools.resources[0].metadata.name }}"
+    command: ceph config set global mon_allow_pool_size_one true
+  changed_when: false
+  when: rac_site_pool_size | int == 1
+
+- name: Create the site pools and storage classes
+  kubernetes.core.k8s:
+    state: present
+    definition: "{{ lookup('ansible.builtin.template', 'site-pools.yml.j2') | from_yaml_all | select | list }}"
+
+- name: Wait for the site pools to be Ready
+  kubernetes.core.k8s_info:
+    api_version: ceph.rook.io/v1
+    kind: CephBlockPool
+    name: "{{ item.name }}"
+    namespace: openshift-storage
+  register: _pool
+  until: (_pool.resources[0].status.phase | default('')) == 'Ready'
+  retries: 40
+  delay: 15
+  loop: "{{ site_pools }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Locate a test object in each pool
+  kubernetes.core.k8s_exec:
+    namespace: openshift-storage
+    pod: "{{ _tools.resources[0].metadata.name }}"
+    command: "ceph osd map {{ item.name }} probe -f json"
+  register: _map
+  changed_when: false
+  loop: "{{ site_pools }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Prove each pool lives only in its own zone
+  ansible.builtin.assert:
+    that: (item.stdout | from_json).acting | difference(zone_osds[item.item.zone]) | length == 0
+    fail_msg: >-
+      {{ item.item.name }} maps to OSD(s) {{ (item.stdout | from_json).acting }}, but zone
+      {{ item.item.zone }} holds {{ zone_osds[item.item.zone] }}. The site disks would not be independent.
+    success_msg: "{{ item.item.name }} -> osd {{ (item.stdout | from_json).acting | join(',') }} in {{ item.item.zone }}"
+  loop: "{{ _map.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"

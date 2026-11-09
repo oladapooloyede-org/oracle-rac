@@ -1,0 +1,172 @@
+---
+# README 9.8 steps 1-3 (minus staging): OS preparation on both nodes.
+
+- name: Install Python 3.11 for Ansible (RHEL 8's platform-python 3.6 is too old)
+  ansible.builtin.raw: rpm -q python3.11 >/dev/null 2>&1 && echo present || sudo dnf -y -q install python3.11
+  register: _py
+  changed_when: "'present' not in _py.stdout"
+
+- name: Gather facts
+  ansible.builtin.setup:
+    gather_subset: [min]
+
+- name: Count the ASM disks attached to the VM
+  ansible.builtin.shell: set -o pipefail; ls /dev/disk/by-id/ | grep -c '^virtio-ASM_' || true
+  register: _asm_attached
+  changed_when: false
+
+- name: Check all {{ rac_asm_disks | length }} ASM disks are attached
+  ansible.builtin.assert:
+    that: _asm_attached.stdout | int == rac_asm_disks | length
+    fail_msg: "{{ inventory_hostname }} sees {{ _asm_attached.stdout }} virtio-ASM_* disks, expected {{ rac_asm_disks | length }}"
+    quiet: true
+
+# --- prepare-node.sh: grid user + ASM groups, /u01 layout, swap, SELinux permissive,
+#     login profiles, interconnect /etc/hosts, THP off, /dev/asm udev names ---------
+- name: Install prepare-node.sh
+  ansible.builtin.copy:
+    src: prepare-node.sh
+    dest: /usr/local/sbin/oracle-rac-prepare-node.sh
+    mode: "0755"
+  become: true
+
+- name: Run prepare-node.sh
+  ansible.builtin.shell: /usr/local/sbin/oracle-rac-prepare-node.sh && touch /etc/oracle-rac-kit.prepared
+  args:
+    creates: /etc/oracle-rac-kit.prepared
+  environment:
+    GRID_PW: "{{ oracle_grid_os_password }}"
+    ORACLE_PW: "{{ oracle_oracle_os_password }}"
+    EXPECTED_ASM_DISKS: "{{ rac_asm_disks | length }}"
+  become: true
+  register: _prep
+  failed_when: false
+  no_log: true            # the environment holds the OS passwords
+
+- name: Show prepare-node.sh errors
+  ansible.builtin.fail:
+    msg: "{{ (_prep.stdout_lines | default([])) + (_prep.stderr_lines | default([])) }}"
+  when: _prep.rc is defined and _prep.rc != 0
+
+- name: Read the kernel command line
+  ansible.builtin.command: cat /proc/cmdline
+  register: _cmdline
+  changed_when: false
+
+- name: Reboot to apply transparent_hugepage=never
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+  become: true
+  when: "'transparent_hugepage=never' not in _cmdline.stdout"
+
+- name: Check the result (grid user, 9 /dev/asm devices, SELinux not enforcing)
+  ansible.builtin.shell: |
+    set -e
+    id grid >/dev/null
+    echo "asm=$(ls /dev/asm | wc -l)"
+    echo "owner=$(stat -L -c %U:%G /dev/asm/ASM_OCR_A)"
+    echo "selinux=$(getenforce)"
+  register: _post
+  changed_when: false
+
+- name: Fail if the node isn't ready for Oracle
+  ansible.builtin.assert:
+    that:
+      - "'asm=' ~ (rac_asm_disks | length) in _post.stdout_lines"
+      - "'owner=grid:asmadmin' in _post.stdout_lines"
+      - "'selinux=Enforcing' not in _post.stdout_lines"
+    fail_msg: "{{ inventory_hostname }}: {{ _post.stdout_lines }}"
+    quiet: true
+
+# --- scp wrapper -----------------------------------------------------------------
+# The 19.3 tools copy between nodes with quoted remote paths, which RHEL 8's OpenSSH 8
+# scp rejects without -T (then: INS-06006 "Passwordless SSH connectivity not set up").
+# Safe to re-run: the real binary is moved once, and if scp.orig was ever overwritten
+# by the wrapper (which makes scp.orig call itself forever and piles up processes), the
+# real binary is restored from the openssh-clients package.
+- name: Keep the real scp binary as /usr/bin/scp.orig
+  ansible.builtin.shell: |
+    set -eu
+    is_elf() { [ "$(head -c 4 "$1" | tail -c 3)" = "ELF" ]; }
+    changed=no
+    if [ -e /usr/bin/scp.orig ] && ! is_elf /usr/bin/scp.orig; then
+      rm -f /usr/bin/scp.orig; changed=yes
+    fi
+    if [ ! -e /usr/bin/scp.orig ]; then
+      is_elf /usr/bin/scp || dnf -y -q reinstall openssh-clients
+      mv /usr/bin/scp /usr/bin/scp.orig; changed=yes
+    fi
+    echo "changed=$changed"
+  become: true
+  register: _scp
+  changed_when: "'changed=yes' in _scp.stdout"
+
+- name: Install the scp -T wrapper
+  ansible.builtin.copy:
+    dest: /usr/bin/scp
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      # Oracle 19.3 tools on RHEL 8: OpenSSH 8 scp needs -T for their quoted remote paths.
+      # Remove after applying a 19c Release Update: mv /usr/bin/scp.orig /usr/bin/scp
+      exec /usr/bin/scp.orig -T "$@"
+  become: true
+
+# --- Prove the disks are shared across sites ---------------------------------------
+# Each node writes to the OTHER site's disk and the other node reads it back. Skipped
+# once ASM or Clusterware own the disks: writing then would corrupt a disk group.
+- name: Check whether ASM or Clusterware already use the disks
+  ansible.builtin.shell: |
+    [ -e /etc/oracle/olr.loc ] && { echo in-use; exit 0; }
+    for d in ASM_DATA_A2 ASM_DATA_B2; do
+      dd if=/dev/asm/$d bs=4096 count=1 iflag=direct status=none | grep -aq ORCLDISK && { echo in-use; exit 0; }
+    done
+    echo free
+  become: true
+  register: _disk_state
+  changed_when: false
+
+- name: Cross-site write/read test
+  when: groups['rac_nodes'] | map('extract', hostvars, ['_disk_state', 'stdout']) | unique == ['free']
+  become: true
+  block:
+    - name: Pick a unique marker
+      ansible.builtin.set_fact:
+        _marker: "XRAC{{ 99999999 | random }}"
+      run_once: true
+
+    - name: racnode1 (site A) writes to a site-B disk
+      ansible.builtin.shell: >-
+        printf 'A-{{ _marker }}' | dd of=/dev/asm/ASM_DATA_B2 bs=512 count=1 oflag=direct conv=sync status=none
+      when: inventory_hostname == 'racnode1'
+      changed_when: true
+
+    - name: racnode2 (site B) writes to a site-A disk
+      ansible.builtin.shell: >-
+        printf 'B-{{ _marker }}' | dd of=/dev/asm/ASM_DATA_A2 bs=512 count=1 oflag=direct conv=sync status=none
+      when: inventory_hostname == 'racnode2'
+      changed_when: true
+
+    - name: Each node reads what the other wrote
+      ansible.builtin.shell: >-
+        dd if=/dev/asm/{{ 'ASM_DATA_A2' if inventory_hostname == 'racnode1' else 'ASM_DATA_B2' }}
+        bs=512 count=1 iflag=direct status=none | tr -d '\0'
+      register: _readback
+      changed_when: false
+
+    - name: Check the data crossed sites
+      ansible.builtin.assert:
+        that: _readback.stdout == _expect
+        fail_msg: >-
+          {{ inventory_hostname }} read '{{ _readback.stdout }}', expected '{{ _expect }}'.
+          The disk isn't shared: check the PVC is ReadWriteMany + Block and both VMs list it.
+        success_msg: "{{ inventory_hostname }} read the other site's write"
+      vars:
+        _expect: "{{ ('B-' if inventory_hostname == 'racnode1' else 'A-') ~ _marker }}"
+
+    - name: Wipe the test blocks
+      ansible.builtin.shell: >-
+        for d in ASM_DATA_A2 ASM_DATA_B2; do
+        dd if=/dev/zero of=/dev/asm/$d bs=1M count=10 oflag=direct status=none; done
+      when: inventory_hostname == 'racnode1'
+      changed_when: true

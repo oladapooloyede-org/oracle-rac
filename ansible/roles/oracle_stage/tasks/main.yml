@@ -1,0 +1,59 @@
+---
+# README 5.0: the Oracle zips go to /u01/stage on racnode1 only (the installers copy
+# the software to racnode2 themselves). Either copied from the control node through
+# the API server (~6 GB, can take a while) or downloaded by the VM from a URL.
+
+- name: Stage the Oracle software on racnode1
+  when: inventory_hostname == 'racnode1'
+  become: true
+  block:
+    - name: Create {{ ora_stage }} (writable by cloud-user, readable by grid/oracle)
+      ansible.builtin.file:
+        path: "{{ ora_stage }}"
+        state: directory
+        owner: cloud-user
+        group: oinstall
+        mode: "2775"
+
+    - name: Check which zips are already staged and intact
+      ansible.builtin.shell: >-
+        [ -f {{ ora_stage }}/{{ item }} ] && unzip -tqq {{ ora_stage }}/{{ item }} >/dev/null 2>&1
+        && echo ok || echo missing
+      loop: ["{{ grid_zip_name }}", "{{ db_zip_name }}"]
+      register: _staged
+      changed_when: false
+
+    - name: Download the zips in the VM
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "{{ ora_stage }}/{{ item.name }}"
+        owner: cloud-user
+        group: oinstall
+        mode: "0644"
+        force: true
+        timeout: 600
+      loop:
+        - {name: "{{ grid_zip_name }}", url: "{{ oracle_grid_zip_url }}", state: "{{ _staged.results[0].stdout }}"}
+        - {name: "{{ db_zip_name }}", url: "{{ oracle_db_zip_url }}", state: "{{ _staged.results[1].stdout }}"}
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.url | length > 0 and item.state != 'ok'
+
+    - name: Copy the zips from the control node (about 3 GB each; several minutes per file)
+      ansible.builtin.copy:
+        src: "{{ item.path | expanduser }}"
+        dest: "{{ ora_stage }}/{{ item.name }}"
+        owner: cloud-user
+        group: oinstall
+        mode: "0644"
+      loop:
+        - {name: "{{ grid_zip_name }}", url: "{{ oracle_grid_zip_url }}", path: "{{ oracle_grid_zip_local }}", state: "{{ _staged.results[0].stdout }}"}
+        - {name: "{{ db_zip_name }}", url: "{{ oracle_db_zip_url }}", path: "{{ oracle_db_zip_local }}", state: "{{ _staged.results[1].stdout }}"}
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.url | length == 0 and item.state != 'ok'
+
+    - name: Verify the zips
+      ansible.builtin.command: unzip -tqq {{ ora_stage }}/{{ item }}
+      loop: ["{{ grid_zip_name }}", "{{ db_zip_name }}"]
+      changed_when: false

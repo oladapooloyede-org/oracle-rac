@@ -1,0 +1,40 @@
+{#- One Ceph pool per site, pinned to that zone's CRUSH bucket, plus a storage class
+    for each. LAB ONLY: a default ODF install on AWS has one OSD per zone, so the pools
+    are size 1 and ASM's cross-site mirror is the only redundancy. Custom crushRoot
+    pools aren't a Red Hat-supported ODF configuration. -#}
+{% for p in site_pools %}
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: {{ p.name }}
+  namespace: openshift-storage
+spec:
+  crushRoot: {{ p.zone }}
+  failureDomain: host
+  replicated:
+    size: {{ rac_site_pool_size }}
+    requireSafeReplicaSize: {{ (rac_site_pool_size | int > 1) | lower }}
+---
+# layering only: no exclusive-lock, so both RAC nodes can write the same image
+# without the lock ping-ponging between them on every write.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ p.name }}
+provisioner: openshift-storage.rbd.csi.ceph.com
+parameters:
+  clusterID: openshift-storage
+  pool: {{ p.name }}
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: openshift-storage
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: openshift-storage
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: openshift-storage
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+{% endfor %}

@@ -1,0 +1,24 @@
+---
+# Phase 1: everything on the OpenShift side, from a fresh AWS IPI cluster to two
+# running RAC VMs. Talks only to the API server (current oc login / KUBECONFIG).
+# Safe to re-run: every step converges to the desired state.
+- name: Platform - workers, operators, storage and RAC VMs
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../vars/rac_layout.yml
+  roles:
+    - role: preflight
+      tags: [always]
+    - role: machinesets          # metal (RAC) + ODF MachineSets; does not wait
+      tags: [machinesets]
+    - role: operators            # ODF + OpenShift Virtualization via OLM
+      tags: [operators]
+    - role: odf                  # storage nodes, StorageCluster, VM storage class
+      tags: [odf]
+    - role: cnv                  # HyperConverged, RHEL 8 boot source, KVM-ready metal nodes
+      tags: [cnv]
+    - role: ceph_site_pools      # rac-site-a / rac-site-b / rac-site-quorum
+      tags: [ceph]
+    - role: rac_platform         # namespace, overlays, DNS, 9 shared disks, 2 VMs
+      tags: [rac_platform]

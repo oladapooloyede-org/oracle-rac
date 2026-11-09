@@ -1,0 +1,38 @@
+# Multus secondary networks the RAC VMs attach to.
+# No IPAM: Oracle Clusterware owns the VIP and SCAN addresses and moves them
+# between nodes via gratuitous ARP, so IPs are set statically in the guest.
+# Add "vlan": <id> to either config if the NIC is a trunk port.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: rac-public
+  namespace: oracle-rac
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br-rac-pub
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "rac-public",
+      "type": "bridge",
+      "bridge": "br-rac-pub",
+      "macspoofchk": true
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: rac-private
+  namespace: oracle-rac
+  annotations:
+    k8s.v1.cni.cncf.io/resourceName: bridge.network.kubevirt.io/br-rac-priv
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "rac-private",
+      "type": "bridge",
+      "bridge": "br-rac-priv",
+      "mtu": 9000,
+      "macspoofchk": true
+    }
