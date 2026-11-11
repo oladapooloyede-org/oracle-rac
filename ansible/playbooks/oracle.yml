@@ -20,6 +20,10 @@
   hosts: rac_nodes
   gather_facts: false
   order: inventory              # racnode1 first: root scripts must run there first
+  # The two nodes are built as a pair: if either fails, stop both. Otherwise the other
+  # carries on alone (e.g. racnode2 running root.sh first, or looking up racnode1's
+  # SSH keys that were never gathered) and the real error scrolls away.
+  any_errors_fatal: true
   vars_files:
     - ../vars/rac_layout.yml
   pre_tasks:

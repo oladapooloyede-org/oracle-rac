@@ -29,6 +29,8 @@
 
 - name: Check the release supports the quorum failure group parameter
   ansible.builtin.command: grep -q quorumFailureGroupNames {{ grid_home }}/install/response/gridsetup.rsp
+  become: true
+  become_user: grid
   changed_when: false
   when: inventory_hostname == 'racnode1'
 
@@ -55,6 +57,7 @@
     src: "{{ grid_home }}/cv/rpm/cvuqdisk-1.0.10-1.rpm"
     dest: "{{ inventory_dir }}/../.cache/cvuqdisk-1.0.10-1.rpm"
     flat: true
+  become: true
   when:
     - inventory_hostname == 'racnode1'
     - groups['rac_nodes'] | map('extract', hostvars, ['_cvuq', 'rc']) | select('ne', 0) | list | length > 0
@@ -135,11 +138,14 @@
 - name: Check gridSetup succeeded
   ansible.builtin.assert:
     that: _final.rc | default(0) in [0, 6]
-    fail_msg:
-      - "gridSetup.sh exited {{ _final.rc | default('?') }}. Last lines:"
-      - "{{ (_final.stdout_lines | default([]))[-30:] }}"
-      - "Log: sudo grep -E 'SEVERE|INS-' {{ ora_inventory }}/logs/GridSetupActions*/gridSetupActions*.log (or /tmp/GridSetupActions*)"
+    # Every fail_msg item must be a string (ansible-core 2.19+ validates it even on success)
+    fail_msg: >-
+      {{ ['gridSetup.sh exited ' ~ (_final.rc | default('?')) ~ '. Last lines:']
+         + (_final.stdout_lines | default([]))[-30:]
+         + ["Log: sudo grep -E 'SEVERE|INS-' " ~ ora_inventory ~ "/logs/GridSetupActions*/gridSetupActions*.log (or /tmp/GridSetupActions*)"] }}
     quiet: true
+  # racnode2's root.sh must never run if racnode1's install didn't complete
+  any_errors_fatal: true
   vars:
     _final: "{{ _gridsetup_retry if (_gridsetup_retry is not skipped) else _gridsetup }}"
   when: inventory_hostname == 'racnode1' and not grid_sw_installed
@@ -157,6 +163,18 @@
   poll: 30
   any_errors_fatal: true
   when: inventory_hostname == 'racnode1' and not grid_crs_up
+
+# Belt and braces: root.sh on racnode2 before racnode1 has finished stops with
+# CLSRSC-507 and leaves a half-run checkpoint. Confirm racnode1's stack is up first.
+- name: Check racnode1's root.sh finished before starting racnode2's
+  ansible.builtin.command: "{{ grid_home }}/bin/crsctl check crs"
+  become: true
+  register: _crs1
+  changed_when: false
+  failed_when: _crs1.rc != 0 or 'CRS-4537' not in _crs1.stdout
+  delegate_to: racnode1
+  any_errors_fatal: true
+  when: inventory_hostname == 'racnode2' and not grid_crs_up
 
 - name: Run orainstRoot.sh and root.sh on racnode2 (5-15 minutes)
   ansible.builtin.shell: |
@@ -218,9 +236,9 @@
       - "_gcheck.stdout is search('asm: ASM is running on')"
       - "_gcheck.stdout is search('scan: [1-9]')"
       - "_gcheck.stdout is search('votes: 3')"
-    fail_msg:
-      - "{{ _gcheck.stdout_lines }}"
-      - "Config tools output (last lines): {{ (_cfgtools.stdout_lines | default([]))[-20:] }}"
+    fail_msg: >-
+      {{ _gcheck.stdout_lines + ['Config tools output (last lines):']
+         + (_cfgtools.stdout_lines | default([]))[-20:] }}
     success_msg: "{{ _gcheck.stdout_lines }}"
   when: inventory_hostname == 'racnode1'
 

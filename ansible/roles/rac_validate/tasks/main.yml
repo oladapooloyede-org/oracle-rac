@@ -43,7 +43,10 @@
     - name: Check the results
       ansible.builtin.assert:
         that:
-          - _asm.stdout_lines | select('search', 'ONLINE') | select('search', 'ASM_OCR_') | list | length == 3
+          # Voting files only (" 1. ONLINE <id> (/dev/asm/ASM_OCR_A) [OCR]"); the same disks
+          # also appear in the "disk OCR ..." lines, so match the votedisk format exactly.
+          - _asm.stdout_lines | select('match', '\s*[0-9]+\.\s+ONLINE\s.*ASM_OCR_') | list | length == 3
+          - _asm.stdout_lines | select('match', 'disk OCR \S+ \S+ /dev/asm/ASM_OCR_\S+ ONLINE') | list | length == 3
           - _asm.stdout_lines | select('match', 'disk OCR QUORUM QUORUM') | list | length == 1
           - _asm.stdout_lines | select('match', 'disk (DATA|RECO) SITE[AB] ') | list | length == 6
           - _asm.stdout_lines | select('match', 'prefread ') | select('search', 'SITE[AB]') | list | length == 2

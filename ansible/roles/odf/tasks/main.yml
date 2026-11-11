@@ -73,7 +73,14 @@
     name: ocs-storagecluster
     namespace: openshift-storage
   register: _sc
-  until: (_sc.resources[0].status.phase | default('')) == 'Ready'
+  # phase alone isn't enough: it stays Progressing while Ceph is HEALTH_WARN (e.g. the
+  # size-1 site pools on a rerun) even though the cluster is up. Accept the conditions.
+  until: >-
+    _status.phase | default('') == 'Ready' or
+    (_true | intersect(['Available', 'ReconcileComplete']) | length == 2 and 'Degraded' not in _true)
+  vars:
+    _status: "{{ (_sc.resources | default([]) | first | default({})).status | default({}) }}"
+    _true: "{{ _status.conditions | default([]) | selectattr('status', 'equalto', 'True') | map(attribute='type') | list }}"
   retries: 120
   delay: 15
 

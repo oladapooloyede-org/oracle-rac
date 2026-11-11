@@ -30,9 +30,9 @@
     zone_osds: >-
       {{ zone_osds | default({}) | combine({item: _osds}) }}
   vars:
-    _nodes: "{{ (_tree.stdout | from_json).nodes }}"
-    _zone: "{{ _nodes | selectattr('type', 'equalto', 'zone') | selectattr('name', 'equalto', item) | list }}"
-    _hosts: "{{ _nodes | selectattr('id', 'in', (_zone | first).children | default([])) | list if _zone else [] }}"
+    _crush_nodes: "{{ (_tree.stdout | from_json).nodes }}"
+    _zone: "{{ _crush_nodes | selectattr('type', 'equalto', 'zone') | selectattr('name', 'equalto', item) | list }}"
+    _hosts: "{{ _crush_nodes | selectattr('id', 'in', (_zone | first).children | default([])) | list if _zone else [] }}"
     _osds: "{{ _hosts | map(attribute='children', default=[]) | flatten | list }}"
   loop: "{{ site_pools | map(attribute='zone') | list }}"
 
@@ -54,6 +54,16 @@
     namespace: openshift-storage
     pod: "{{ _tools.resources[0].metadata.name }}"
     command: ceph config set global mon_allow_pool_size_one true
+  changed_when: false
+  when: rac_site_pool_size | int == 1
+
+# Size 1 is deliberate (ASM mirrors across sites), so don't let it hold Ceph in
+# HEALTH_WARN (POOL_NO_REDUNDANCY), which also keeps the StorageCluster phase Progressing.
+- name: Silence the no-redundancy warning for the size-1 site pools
+  kubernetes.core.k8s_exec:
+    namespace: openshift-storage
+    pod: "{{ _tools.resources[0].metadata.name }}"
+    command: ceph config set global mon_warn_on_pool_no_redundancy false
   changed_when: false
   when: rac_site_pool_size | int == 1
 
