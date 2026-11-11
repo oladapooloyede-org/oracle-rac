@@ -43,21 +43,29 @@
   become: true
 
 # Trust every node's host key by short name, FQDN and IP, so ssh never prints a
-# first-contact prompt that would confuse the installer's checks.
+# first-contact prompt that would confuse the installer's checks. Each key is written
+# once for all three names (ssh also checks the IP: CheckHostIP), stale entries from a
+# rebuilt VM are removed first, and a scan that misses a key type is retried.
 - name: Trust the nodes' host keys
   ansible.builtin.shell: |
-    set -e
+    set -eu
     kh=~/.ssh/known_hosts
-    touch "$kh"
-    before=$(sort -u "$kh" | md5sum)
-    ssh-keyscan -T 10 {{ _hosts | join(' ') }} 2>/dev/null >> "$kh"
-    sort -u -o "$kh" "$kh"
-    chmod 600 "$kh"
-    [ "$(sort -u "$kh" | md5sum)" = "$before" ] && echo unchanged || echo changed
-  vars:
-    _hosts: >-
-      {{ groups['rac_nodes'] + (groups['rac_nodes'] | map('regex_replace', '$', '.' ~ rac_domain) | list)
-         + (groups['rac_nodes'] | map('extract', rac_node_defs) | map(attribute='public_ip') | list) }}
+    touch "$kh"; chmod 600 "$kh"
+    before=$(sort "$kh" | md5sum)
+    {% for n in groups['rac_nodes'] %}
+    {% set ip = rac_node_defs[n].public_ip %}
+    keys=""
+    for try in 1 2 3 4 5; do
+      keys=$(ssh-keyscan -T 10 -t rsa,ecdsa,ed25519 {{ ip }} 2>/dev/null | grep -v '^#' || true)
+      [ "$(printf '%s\n' "$keys" | awk 'NF==3' | wc -l)" -eq 3 ] && break
+      sleep 3
+    done
+    [ "$(printf '%s\n' "$keys" | awk 'NF==3' | wc -l)" -eq 3 ] || { echo "ERROR: could not read all 3 host keys of {{ n }} ({{ ip }})" >&2; exit 1; }
+    for h in {{ n }} {{ n }}.{{ rac_domain }} {{ ip }}; do ssh-keygen -R "$h" -f "$kh" >/dev/null 2>&1 || true; done
+    printf '%s\n' "$keys" | awk 'NF==3 {print "{{ n }},{{ n }}.{{ rac_domain }},{{ ip }} " $2 " " $3}' >> "$kh"
+    {% endfor %}
+    rm -f "$kh.old"
+    [ "$(sort "$kh" | md5sum)" = "$before" ] && echo unchanged || echo changed
   loop: [grid, oracle]
   register: _kh
   changed_when: "'changed' in _kh.stdout_lines"

@@ -10,6 +10,8 @@
     done
     sudo -u oracle env ORACLE_HOME={{ db_home }} {{ db_home }}/bin/srvctl config database -d orcl >/dev/null 2>&1 \
       && echo db=yes || echo db=no
+    # Written only after DBCA succeeds: a registered orcl without it is half-built
+    [ -f {{ db_home }}/.oracle-rac-kit.dbca ] && echo dbca=yes || echo dbca=no
   become: true
   register: _dstate
   changed_when: false
@@ -21,6 +23,7 @@
     db_dg_data: "{{ 'dg_DATA=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
     db_dg_reco: "{{ 'dg_RECO=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
     db_exists: "{{ 'db=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
+    db_complete: "{{ 'dbca=yes' in hostvars['racnode1']._dstate.stdout_lines }}"
 
 # --- Software (as oracle; unpacking as grid would leave the home owned by grid) -----
 - name: Unpack the database software into {{ db_home }} (as oracle)
@@ -112,6 +115,21 @@
   when: _dg is not skipped and _dg.stdout_lines is defined
 
 # --- Database ------------------------------------------------------------------------
+# orcl registered in Clusterware but no completion marker: an earlier DBCA run died
+# part-way (e.g. the VM was restarted). Don't build on it and don't delete it silently.
+- name: Stop if a half-built database is registered
+  ansible.builtin.fail:
+    msg:
+      - "orcl is registered in Clusterware but DBCA never finished (no {{ db_home }}/.oracle-rac-kit.dbca)."
+      - "Remove it, then re-run. As oracle on racnode1:"
+      - "  srvctl stop database -d orcl -o abort; srvctl remove database -d orcl -noprompt"
+      - "As grid on racnode1:  asmcmd rm -rf +DATA/ORCL +RECO/ORCL"
+      - "On both nodes (as oracle): remove the orcl line from /etc/oratab and rm -rf /u01/app/oracle/admin/orcl {{ db_home }}/dbs/*orcl*"
+      - "If the database is actually complete and working, mark it instead: sudo touch {{ db_home }}/.oracle-rac-kit.dbca"
+  when:
+    - inventory_hostname == 'racnode1'
+    - oracle_create_database | bool
+    - db_exists and not db_complete
 - name: Create the RAC database orcl / pdb1 (DBCA, 20-40 minutes)
   ansible.builtin.shell: >-
     /usr/local/sbin/oracle-rac-create-db.sh > /var/log/oracle-rac-create-db.log 2>&1
@@ -143,6 +161,16 @@
   ansible.builtin.fail:
     msg: "{{ ['create-db.sh exited ' ~ _dbca.rc ~ '. Full log: /var/log/oracle-rac-create-db.log on racnode1'] + _dbca_log.stdout_lines }}"
   when: _dbca is not skipped and _dbca.rc | default(0) != 0
+
+- name: Remember DBCA finished
+  ansible.builtin.file:
+    path: "{{ db_home }}/.oracle-rac-kit.dbca"
+    state: touch
+    owner: oracle
+    group: oinstall
+    mode: "0644"
+  become: true
+  when: inventory_hostname == 'racnode1' and _dbca is not skipped and _dbca.rc | default(0) == 0
 
 # --- Application service with failover ---------------------------------------------
 # The default pdb1 service has no failover: sessions on a lost instance just get an

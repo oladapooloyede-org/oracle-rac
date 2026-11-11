@@ -118,11 +118,14 @@ spec:
           sockets: 1
           cores: {{ rac_vm_cores }}
           threads: 1
+        memory:
+          guest: {{ rac_vm_memory }}
         resources:
           requests:
             memory: {{ rac_vm_memory }}
           limits:
-            memory: {{ rac_vm_memory }}
+            # guest RAM + headroom for QEMU (KubeVirt adds its overhead estimate on top)
+            memory: {{ (rac_vm_memory | regex_replace('Gi$', '') | int) + (rac_vm_memory_headroom_gi | int) }}Gi
         ioThreadsPolicy: auto
         devices:
           blockMultiQueue: true

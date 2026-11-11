@@ -93,10 +93,12 @@
     kind: StorageClass
     name: "{{ rac_vm_storage_class }}"
   register: _virt_sc
-  until: _virt_sc.resources | length > 0
-  retries: 20
+  # Give up after 20 tries (~5 min) and create the class below. Ending the loop through
+  # the condition, not by running out of retries: ansible-core 2.19+ prints
+  # "[ERROR] Task failed" on exhausted retries even with failed_when: false.
+  until: _virt_sc.resources | length > 0 or (_virt_sc.attempts | default(0)) >= 20
+  retries: 25
   delay: 15
-  failed_when: false
 
 - name: Create the VM storage class
   kubernetes.core.k8s:

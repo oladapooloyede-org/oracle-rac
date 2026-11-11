@@ -7,6 +7,11 @@ spec:
   # Toolbox: the ceph_site_pools role reads the CRUSH tree with it
   enableCephTools: true
   resourceProfile: balanced
+  # The RAC only uses RBD block storage. NooBaa (object storage) needs cloud credentials
+  # that sandbox clusters often can't mint (kube-system/aws-creds removed), and while it
+  # waits the StorageCluster never becomes Available. Don't deploy it.
+  multiCloudGateway:
+    reconcileStrategy: ignore
   storageDeviceSets:
     # One OSD per zone on EBS. ODF spreads the 3 replicas across the 3 labelled zones,
     # which gives the per-zone CRUSH buckets the site pools are pinned to.

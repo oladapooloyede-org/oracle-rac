@@ -51,7 +51,11 @@ rac_site_pool_size: 1
 # --- RAC VMs -----------------------------------------------------------------
 rac_namespace: oracle-xrac
 rac_vm_cores: 8
-rac_vm_memory: 32Gi
+rac_vm_memory: 32Gi              # guest RAM (Gi)
+# Extra room above the guest RAM for QEMU itself (I/O threads, 9 block devices, vhost).
+# KubeVirt's own estimate (~400Mi) is too small here: with a full SGA, qemu-kvm grew past
+# a 32Gi limit and the kernel OOM-killed it in the middle of DBCA.
+rac_vm_memory_headroom_gi: 4
 rac_vm_root_size: 60Gi
 rac_vm_u01_size: 150Gi
 rac_vm_storage_class: ocs-storagecluster-ceph-rbd-virtualization
